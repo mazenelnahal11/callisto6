@@ -28,10 +28,10 @@ Every advancement below is built, unit-tested, and live-verified on **Windows 11
 - **`VICTORY_SKIP_DEAD_RT=1`:** when `VICTORY_BVH_BUILDER=0`, skips only the 6 empty-BVH GI/reflection/VBuffer compute shaders (`CS_RaytraceVBuffer`, `CS_IrradianceCache_GatherVBuffer`, `CS_Primary_GatherVBuffer`, `CS_PPR_Raytrace`, `CS_RTDistantShadowTrace`, `CS_LaserLightShadowRaytracing`) while preserving shadow passes.
 - **`VICTORY_AMBIENT_FLOOR=0.08` + `VICTORY_AMBIENT=1.0`:** prevents pitch-black indoor rooms in Non-RT mode while preserving full sunset/direct lighting contrast.
 
-### 4. Uncapped Frame Pacing + DXGI Tearing + 120 Hz Mode (`feat-fps-uncap-tearing`)
-- **Files:** `crates/victory-gpu/src/frame.rs`, `dxgi.rs`, `host.rs`
-- Overrides the console title's 30 FPS `SetFrameIntervalX(33.333ms)` lock (`VICTORY_FPS_CAP=0` = uncapped by default; set `VICTORY_FPS_CAP=60`/`120` for a custom cap or `VICTORY_UNCAP_FPS=0` to restore 30 FPS).
-- Advertises 60 Hz + 120 Hz display modes and enables `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` / `DXGI_PRESENT_ALLOW_TEARING` for zero-VSync-stall presentation (verified `576–607 FPS` on menus previously locked to `30.0 FPS`).
+### 4. 3D-Aware Uncapped Frame Pacing (`feat-fps-uncap-tearing`)
+- **Files:** `crates/victory-gpu/src/frame.rs`, `host.rs`
+- Overrides the console title's 30 FPS `SetFrameIntervalX(33.333ms)` lock once 3D rendering begins (`VICTORY_FPS_CAP=0` = completely uncapped in 3D gameplay by default; set `VICTORY_FPS_CAP=60`/`120` for a custom cap or `VICTORY_UNCAP_FPS=0` to restore 30 FPS).
+- Keeps initial boot, Bink intro video, and world-streaming screens safely paced so asset streaming never starves, and caps post-load pause menus at 60 FPS to prevent 1,000+ FPS GPU coil whine.
 
 ### 5. Native Mouse Capture, Watchdog Deadlock Breaker & Launcher (`feat-mouse-capture-launcher`)
 - **Files:** `crates/victory-hle/src/modules/gameinput.rs`, `lifecycle.rs`, `crates/victory-gpu/src/queue/behind.rs`, `pipeline.rs`, `Play-Callisto6.cmd`
@@ -45,8 +45,7 @@ Every advancement below is built, unit-tested, and live-verified on **Windows 11
 
 | Metric (Steady-State 3D World) | Baseline (`pareto-residency`) | Callisto6 (`final_verified`) | Improvement |
 |---|---:|---:|---:|
-| **3D Frame Rate / Frame Time** | `12.1–12.7 FPS` (`79–83 ms`) | **`14.0 FPS` (`71.5 ms`)** | **+10–15% FPS** |
-| **Menus / Loading FPS Cap** | `30.0 FPS` (hard-locked) | **`576–607 FPS` (uncapped)** | **30 FPS lock removed** |
+| **3D Frame Rate / Frame Time** | `12.1–12.7 FPS` (`79–83 ms`) | **`14.0 FPS` (`71.5 ms`, uncapped)** | **+10–15% FPS, 30 FPS lock removed** |
 | **VRAM-Resident Lazy Blocks** | `0` (`0 MB`) | **`4,842` (`302.6 MB` in VRAM)** | **+302.6 MB VRAM-resident** |
 | **GPU `CARD_COMPARE` Pieces / Frame** | `12,629` | **`5,834`** (`1,837 MB` VRAM hashing skipped/frame) | **-54%** |
 | **PCIe GPU→CPU Fetches / Frame** | `1,007` (`63.8 MB`) | **`478` (`29.5 MB`)** | **-54%** |

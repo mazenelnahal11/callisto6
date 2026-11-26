@@ -34,12 +34,27 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Tracks whether the title has entered 3D rendering (`draws >= 100`) and
+/// whether the current frame is a 3D frame vs a light menu/loading frame.
+/// Uncapping only after 3D starts avoids 1,000+ FPS boot/loading spin that
+/// starves asset streaming and breaks intro video/menu timing.
+static IN_3D: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_DRAWS: AtomicU64 = AtomicU64::new(0);
 
-/// Target FPS cap override:
+/// Called once per presented frame with the draw count of that frame.
+pub(crate) fn note_frame_draws(draws: u64) {
+    LAST_DRAWS.store(draws, Ordering::Relaxed);
+    if draws >= 100 {
+        IN_3D.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Target FPS cap override for 3D gameplay:
 /// - `VICTORY_FPS_CAP=0` (or `VICTORY_UNCAP_FPS=1`, default in non-test builds):
-///   `Some(0)` — completely uncapped (no 30 FPS sleep in `WaitFrameEventX`).
-/// - `VICTORY_FPS_CAP=<N>` (`N >= 1`): caps frame pacing at `N` FPS.
-/// - `VICTORY_UNCAP_FPS=0`: `None` — honor the title's requested interval (e.g. 30 FPS).
+///   `Some(0)` — completely uncapped in 3D gameplay (menus/pause capped at 60 FPS;
+///   initial boot/loading keeps native pacing so streaming never starves).
+/// - `VICTORY_FPS_CAP=<N>` (`N >= 1`): caps 3D gameplay at `N` FPS.
+/// - `VICTORY_UNCAP_FPS=0`: `None` — honor the title's requested interval (30 FPS).
 pub(crate) fn fps_cap() -> Option<u32> {
     static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
@@ -73,6 +88,25 @@ fn effective_interval(requested: Duration, cap: Option<u32>) -> Option<Duration>
     }
 }
 
+/// Active interval override right now:
+/// - Before 3D world entry (boot/video/initial load): `Some(requested)` (safe native pacing).
+/// - In 3D gameplay (`LAST_DRAWS >= 100`): user's `fps_cap()` (`None` = uncapped).
+/// - In pause/in-game menus after 3D entry (`LAST_DRAWS < 100`): smooth 60 FPS (`SIXTIETH`)
+///   so menus never coil-whine at 1,000 FPS.
+fn active_interval(requested: Duration, cap: Option<u32>, in_3d: bool, last_draws: u64) -> Option<Duration> {
+    if !in_3d {
+        return Some(requested);
+    }
+    if last_draws < 100 {
+        return match cap {
+            None => Some(requested),
+            Some(0) => Some(SIXTIETH),
+            Some(fps) => Some(Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 60)))),
+        };
+    }
+    effective_interval(requested, cap)
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -87,18 +121,15 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let requested = match length {
+    let interval = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    let cap = fps_cap();
-    let effective = effective_interval(requested, cap);
-    match cap {
-        Some(0) => tracing::info!(?requested, "frame interval overridden: uncapped (VICTORY_FPS_CAP=0)"),
-        Some(fps) => tracing::info!(?requested, effective = ?effective, fps, "frame interval overridden (VICTORY_FPS_CAP)"),
-        None => tracing::info!(interval = ?requested, "frame interval"),
+    match fps_cap() {
+        Some(0) => tracing::info!(?interval, "frame interval (3D gameplay uncapped via VICTORY_FPS_CAP=0)"),
+        Some(fps) => tracing::info!(?interval, fps, "frame interval (3D gameplay cap via VICTORY_FPS_CAP)"),
+        None => tracing::info!(?interval, "frame interval"),
     }
-    let interval = effective.unwrap_or(Duration::ZERO);
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -153,8 +184,17 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         interval: SIXTIETH,
         first: 0,
     });
+    let Some(active) = active_interval(
+        c.interval,
+        fps_cap(),
+        IN_3D.load(Ordering::Relaxed),
+        LAST_DRAWS.load(Ordering::Relaxed),
+    ) else {
+        let tick = last(kind).load(Ordering::Relaxed) + 1;
+        return (tick, Duration::ZERO);
+    };
     let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
+    let interval = active.as_nanos().max(1);
     let tick =
         (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
@@ -177,29 +217,6 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
-    if fps_cap() == Some(0) {
-        let tick = last(kind).fetch_add(1, Ordering::Relaxed) + 1;
-        if origin {
-            let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-            if !token.is_null() {
-                // SAFETY: checked non-null; the title passes its token.
-                unsafe { token.write(frame) };
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        tracing::debug!(
-            kind,
-            timeout_ms,
-            flags,
-            hr = S_OK,
-            tick,
-            wait_us = 0u64,
-            frame = current(),
-            "frame wait (uncapped)"
-        );
-        let _ = (tick, timeout_ms, flags);
-        return S_OK;
-    }
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
@@ -342,5 +359,9 @@ mod tests {
         assert_eq!(effective_interval(thirty, Some(0)), None);
         assert_eq!(effective_interval(thirty, Some(60)), Some(Duration::from_micros(16_666)));
         assert_eq!(effective_interval(thirty, Some(120)), Some(Duration::from_micros(8_333)));
+        // Boot/loading stays at native interval; 3D gameplay uncaps; pause menus cap at 60 FPS.
+        assert_eq!(active_interval(thirty, Some(0), false, 10), Some(thirty));
+        assert_eq!(active_interval(thirty, Some(0), true, 4500), None);
+        assert_eq!(active_interval(thirty, Some(0), true, 12), Some(SIXTIETH));
     }
 }

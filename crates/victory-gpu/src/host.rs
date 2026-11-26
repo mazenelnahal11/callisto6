@@ -8874,7 +8874,6 @@ const BUFFERS: u32 = 2;
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
-    allow_tearing: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -8898,6 +8897,7 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    last_frame_drawn: u64,
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -8906,12 +8906,14 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
-            drawn: crate::draw::drawn(),
+            drawn,
+            last_frame_drawn: drawn,
             logged: now,
             caption: None,
         }
@@ -9496,15 +9498,13 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let present_flags = if p.allow_tearing {
-                DXGI_PRESENT_ALLOW_TEARING
-            } else {
-                DXGI_PRESENT(0)
-            };
-            let _ = p.swap_chain.Present(0, present_flags);
+            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
+            let draws_now = crate::draw::drawn();
+            crate::frame::note_frame_draws(draws_now.saturating_sub(p.meter.last_frame_drawn));
+            p.meter.last_frame_drawn = draws_now;
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -9528,16 +9528,6 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let allow_tearing = factory.cast::<IDXGIFactory5>().is_ok_and(|f5| {
-                let mut supported = 0u32;
-                f5.CheckFeatureSupport(
-                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                    (&raw mut supported).cast(),
-                    size_of::<u32>() as u32,
-                )
-                .is_ok()
-                    && supported != 0
-            });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -9549,11 +9539,6 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: if allow_tearing {
-                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
-                } else {
-                    0
-                },
                 ..Default::default()
             };
             let swap_chain = factory
@@ -9561,11 +9546,10 @@ impl Host {
                 .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, allow_tearing, "presenting to a window");
+            tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
-                allow_tearing,
                 width,
                 height,
                 format,

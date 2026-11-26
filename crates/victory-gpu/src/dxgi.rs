@@ -248,8 +248,10 @@ fn display_size() -> (u32, u32) {
     })
 }
 
-/// The console's mode list: reports 60 Hz and (when uncapped / >60 FPS)
-/// 120 Hz modes so titles can select high-refresh frame intervals.
+/// The console's mode list: one 4K mode at 60 Hz (the title looks
+/// for a 120 Hz one to allow 120 Hz frame intervals).
+/// shortcut: fixed mode, not the host display's; report the host's rates if
+/// a title paces by them.
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -261,33 +263,26 @@ extern "system" fn modes(
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
-    let allow_120 = crate::frame::fps_cap().is_some_and(|c| c == 0 || c > 60);
-    let total: u32 = if allow_120 { 2 } else { 1 };
     if out.is_null() {
-        *count = total;
+        *count = 1;
         return S_OK;
     }
-    if *count < total {
+    if *count < 1 {
         return MORE_DATA;
     }
-    *count = total;
+    *count = 1;
     let (width, height) = display_size();
-    let mode_at = |hz: u32| Mode {
+    let mode = Mode {
         width,
         height,
-        refresh: [hz, 1],
+        refresh: [60, 1],
         format: 0,
         scanlines: 1, // progressive
         scaling: 0,
         flags: 0,
     };
-    // SAFETY: checked non-null; room for `count >= total` modes.
-    unsafe {
-        out.write(mode_at(60));
-        if allow_120 {
-            out.add(1).write(mode_at(120));
-        }
-    }
+    // SAFETY: checked non-null; room for `count` >= 1 modes.
+    unsafe { out.write(mode) };
     S_OK
 }
 
