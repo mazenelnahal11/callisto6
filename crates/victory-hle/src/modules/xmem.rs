@@ -316,6 +316,45 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// Large `XMemAllocDefault` blocks backed by write-watched `VirtualAlloc`
+/// so GPU shadows over host-heap buffers get hardware 4 KiB dirty tracking
+/// instead of blind whole-buffer re-uploads every submission:
+/// maps `user_ptr -> (alloc_base, alloc_size)`.
+static WATCHED_ALLOCS: LazyLock<Mutex<HashMap<usize, (usize, usize)>>> = LazyLock::new(Default::default);
+
+/// Maximum physical-page section size committed upfront with `SEC_COMMIT`
+/// (`VICTORY_COMMIT_SECTIONS_MB`, default `4096` MiB; `0` forces `SEC_RESERVE`)
+/// so D3D12 can open physical-page sections (including the 3.9 GiB streaming
+/// pool) zero-copy via `OpenExistingHeapFromFileMapping`.
+///
+/// Automatically falls back to `SEC_RESERVE` when system available commit
+/// headroom is below `size + 3 GiB` so 16 GB PCs under heavy multitasking never
+/// exhaust OS commit; `victory-gpu`'s exact-view window trimming then handles
+/// `SEC_RESERVE` views with zero `view-hole` thrashing.
+fn commit_sections_limit() -> usize {
+    static LIMIT: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_COMMIT_SECTIONS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4096)
+            .saturating_mul(MIB)
+    });
+    *LIMIT
+}
+
+/// Returns current OS available commit bytes (`CommitLimit - CommitTotal`), or
+/// `None` if `K32GetPerformanceInfo` fails.
+fn available_os_commit_bytes() -> Option<usize> {
+    let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    info.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: valid PERFORMANCE_INFORMATION pointer with initialized `cb`.
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 {
+        return None;
+    }
+    let free_pages = info.CommitLimit.saturating_sub(info.CommitTotal);
+    free_pages.checked_mul(info.PageSize)
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
@@ -330,6 +369,39 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    // Large allocations (>= 64 KiB) are served from write-watched VirtualAlloc
+    // memory rather than the process heap so any title buffer created over them
+    // gets 4 KiB hardware dirty tracking via `GetWriteWatch` instead of being
+    // treated as `NOT_WATCHED` and blindly copied whole every submission.
+    if size >= PAGE {
+        let align = layout.align();
+        let overhead = if align <= PAGE { 0 } else { align };
+        if let Some(total) = size.checked_add(overhead).and_then(|n| n.checked_next_multiple_of(PAGE)) {
+            // SAFETY: fresh private write-watched reservation and commit.
+            let base = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    total,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            };
+            if !base.is_null() {
+                let base_addr = base as usize;
+                let user_addr = if align <= PAGE {
+                    base_addr
+                } else {
+                    base_addr.next_multiple_of(align)
+                };
+                WATCHED_ALLOCS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(user_addr, (base_addr, total));
+                victory_gpu::title_memory_allocated(base_addr, total);
+                return user_addr as *mut c_void;
+            }
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -357,10 +429,20 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         return;
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
-    // whole reservation, or a header-prefixed block.
+    // whole reservation, a write-watched large allocation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
+        if let Some((base, total)) = WATCHED_ALLOCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(address as usize))
+        {
+            victory_gpu::title_memory_freed(base, total);
+            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
@@ -387,6 +469,8 @@ const PAGE: usize = 64 << 10;
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// True when created with `SEC_COMMIT` (all pages already committed).
+    sec_commit: bool,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
@@ -447,6 +531,9 @@ impl Section {
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
+        if self.sec_commit {
+            return true;
+        }
         use std::sync::atomic::Ordering;
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
@@ -645,24 +732,38 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
+    // A pagefile-backed section of `size` bytes: commit upfront (`SEC_COMMIT`)
+    // when within `VICTORY_COMMIT_SECTIONS_MB` and OS commit headroom has at
+    // least 3 GiB to spare so `OpenExistingHeapFromFileMapping` can open it
+    // zero-copy without starving 16 GB systems.
+    let headroom_ok = size <= 512 * MIB
+        || available_os_commit_bytes().is_none_or(|free| free >= size.saturating_add(3 * 1024 * MIB));
+    let mut sec_commit = on_wine() || (size <= commit_sections_limit() && headroom_ok);
     // SAFETY: plain section creation.
-    let handle = unsafe {
+    let mut handle = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            PAGE_READWRITE | if sec_commit { SEC_COMMIT } else { SEC_RESERVE },
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
         )
     };
+    if handle.is_null() && sec_commit && !on_wine() {
+        // Fallback to SEC_RESERVE if commit limit is tight.
+        sec_commit = false;
+        handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -672,17 +773,20 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     tracing::debug!(
         n,
+        sec_commit,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    // For the GPU side's zero-copy UMA & in-place census: only a committed
+    // section can be opened as a host heap via OpenExistingHeapFromFileMapping.
+    victory_gpu::title_memory_section(handle as usize, size as u64, sec_commit);
+    let init_bits = if sec_commit { u64::MAX } else { 0 };
     let section = Arc::new(Section {
         handle,
         pages: n,
+        sec_commit,
         window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(init_bits)).collect(),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -1868,6 +1972,33 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// The title's own `VirtualAlloc`. Adds `MEM_WRITE_WATCH` on large fresh
+/// private data reservations so GPU shadows over them get 4 KiB hardware dirty
+/// tracking instead of blind whole-buffer re-uploads every submission.
+extern "system" fn title_virtual_alloc(
+    address: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    const MEM_RESET: u32 = 0x0008_0000;
+    let can_watch = address.is_null()
+        && size >= PAGE
+        && (kind & MEM_RESERVE != 0)
+        && (kind & (MEM_RESERVE_PLACEHOLDER | PAGES_2M | PAGES_64K_BIT | MEM_RESET) == 0)
+        && matches!(protect, PAGE_READWRITE | PAGE_NOACCESS);
+    if can_watch {
+        // SAFETY: the title's own arguments plus MEM_WRITE_WATCH.
+        let at = unsafe { VirtualAlloc(address, size, kind | MEM_WRITE_WATCH, protect) };
+        if !at.is_null() {
+            victory_gpu::title_memory_allocated(at as usize, size);
+            return at;
+        }
+    }
+    // SAFETY: the title's own arguments.
+    unsafe { VirtualAlloc(address, size, kind, protect) }
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
@@ -1885,6 +2016,7 @@ pub(crate) fn module() -> HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: vec![
+            crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize },
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),

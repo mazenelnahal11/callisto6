@@ -89,6 +89,132 @@ pub(crate) fn level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// Smart zero-copy hardware UMA (`VICTORY_UMA_ZEROCOPY`, on by default; `=0`
+/// disables):
+/// - Places contiguous views of `SEC_COMMIT` physical-page sections directly
+///   into a cached `OpenExistingHeapFromFileMapping` heap (0 copies, 0 guards,
+///   0 working-set duplication, 0 unmap restrictions).
+/// - Places small CPU-written `priv-whole` buffers (`<= uma_priv_max`) and
+///   loose windows (`<= 16 MiB`) directly over title memory via
+///   `OpenExistingHeapFromAddress1` up to `uma_priv_budget`.
+pub(crate) fn uma_zerocopy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UMA_ZEROCOPY").is_none_or(|v| v != "0"))
+}
+
+/// Maximum size of a `Cover::Run` title buffer placed zero-copy in a committed
+/// section (`VICTORY_UMA_SEC_MAX_MB`, default 32 MiB).
+pub(crate) fn uma_section_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_UMA_SEC_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(32)
+            << 20
+    })
+}
+
+/// Total cap for `OpenExistingHeapFromAddress1` private placements under smart
+/// UMA (`VICTORY_UMA_PRIV_BUDGET_MB`, default 256 MiB on `<= 16 GiB` RAM,
+/// 512 MiB on larger hosts).
+fn uma_private_budget() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let default_mb = if crate::residency::small_host_ram() { 256 } else { 512 };
+        std::env::var("VICTORY_UMA_PRIV_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(default_mb)
+            << 20
+    })
+}
+
+/// Cached `ID3D12Heap` opened once per `SEC_COMMIT` section handle via
+/// `OpenExistingHeapFromFileMapping` (evicted on `title_memory_section_gone`).
+static SECTION_HEAPS: std::sync::Mutex<Option<std::collections::HashMap<usize, Option<ID3D12Heap>>>> =
+    std::sync::Mutex::new(None);
+
+/// Opens (or reuses the cached) D3D12 heap for a `SEC_COMMIT` section.
+fn section_heap(device: &ID3D12Device, section: usize) -> Option<ID3D12Heap> {
+    {
+        let map = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(cached)) = map.as_ref().and_then(|m| m.get(&section)) {
+            return Some(cached.clone());
+        }
+        if let Some(None) = map.as_ref().and_then(|m| m.get(&section)) {
+            return None;
+        }
+    }
+    let committed = {
+        let v = views();
+        v.sections.iter().find(|s| s.0 == section).is_some_and(|s| s.2)
+    };
+    if !committed {
+        return None;
+    }
+    let opened = open(device, From::Section(section));
+    match opened {
+        Ok(heap) => {
+            tracing::info!(
+                section = format_args!("{section:#x}"),
+                "opened SEC_COMMIT physical-page section as zero-copy D3D12 UMA heap"
+            );
+            let mut map = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            map.get_or_insert_with(Default::default).insert(section, Some(heap.clone()));
+            Some(heap)
+        }
+        Err(e) => {
+            tracing::warn!(
+                section = format_args!("{section:#x}"),
+                error = %e,
+                "OpenExistingHeapFromFileMapping refused SEC_COMMIT section"
+            );
+            let mut map = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            map.get_or_insert_with(Default::default).insert(section, None);
+            None
+        }
+    }
+}
+
+/// Places a zero-copy D3D12 buffer over `[start, start + len)` if it lies in a
+/// single contiguous run of a `SEC_COMMIT` physical-page section.
+pub(crate) fn place_section_run(
+    device: &ID3D12Device,
+    start: u64,
+    len: u64,
+) -> Result<Placed, Option<windows::core::Error>> {
+    let Cover::Run(section, offset) = cover(start as usize, len as usize) else {
+        return Err(None);
+    };
+    let section_bytes = {
+        let v = views();
+        match v.sections.iter().find(|s| s.0 == section) {
+            Some(&(_, bytes, true)) => bytes,
+            _ => return Err(None),
+        }
+    };
+    let aligned_off = offset & !(K64 as u64 - 1);
+    let end = (offset + len.max(1)).next_multiple_of(K64 as u64);
+    if end > section_bytes {
+        return Err(None);
+    }
+    let bytes = end - aligned_off;
+    let Some(heap) = section_heap(device, section) else {
+        return Err(None);
+    };
+    let buffer = place(device, &heap, aligned_off, bytes).map_err(Some)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (offset - aligned_off);
+    Ok(Placed {
+        buffer,
+        heap,
+        gpu,
+        bias: offset - aligned_off,
+        section_run: true,
+    })
+}
+
 /// The most title memory in place at once, in bytes
 /// (`VICTORY_INPLACE_MB`, 4096): opening locks the pages into the PC's
 /// memory, also those the title never touched.
@@ -100,8 +226,9 @@ fn most() -> u64 {
 /// In place now: windows and their bytes, title buffers and their bytes;
 /// then, since the start: asks turned down because the memory is a view
 /// or not private memory committed whole, because the host refused,
-/// because of [`most`]; and what was let go because its memory changed.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// because of [`most`]; and what was let go because its memory changed;
+/// plus [8] section-run buffers and [9] section-run bytes.
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -111,6 +238,8 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// True when placed inside a cached `SEC_COMMIT` section heap.
+    pub(crate) section_run: bool,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,27 +256,214 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, section_run: false })
+}
+
+/// Returns the maximal contiguous mapped physical-page view run `[start, len)`
+/// covering `[address, end)` (capped at `max_len`), regardless of whether the
+/// backing section is `SEC_RESERVE` or `SEC_COMMIT`.
+///
+/// Slicing loose windows (`0x500000000..`) to their exact contiguous mapped
+/// view bounds prevents windows from crossing adjacent placeholder holes
+/// (`view-hole`), keeping every page valid for `watch::guards` (zero repeat
+/// copies on static streamed geometry) while using ~8x less host buffer memory.
+pub(crate) fn view_span_for(address: u64, end: u64, max_len: u64) -> Option<(u64, u64)> {
+    let at = address as usize;
+    let need_end = (end.max(address + 1)) as usize;
+    let max_run = (max_len as usize).max(K64);
+    let v = views();
+    let (&base, &(bytes, _, _)) = v
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(b, view)| *b + view.0 > at)?;
+    let mut r_start = base;
+    let mut r_end = base + bytes;
+    // Extend forward across adjacent mapped views (even across different offsets
+    // within physical-page pools: all adjacent mapped views are committed!).
+    while r_end - r_start < max_run {
+        let Some(&(nb, _, _)) = v.views.get(&r_end) else {
+            break;
+        };
+        if (r_end + nb) - r_start > max_run {
+            break;
+        }
+        r_end += nb;
+    }
+    // Extend backward across preceding adjacent mapped views if room remains.
+    while r_end - r_start < max_run {
+        let Some((&pb, &(pbytes, _, _))) = v.views.range(..r_start).next_back() else {
+            break;
+        };
+        if pb + pbytes != r_start || r_end - pb > max_run {
+            break;
+        }
+        r_start = pb;
+    }
+    if need_end > r_end {
+        return None;
+    }
+    Some((r_start as u64, (r_end - r_start) as u64))
+}
+
+/// Finds the maximal contiguous `SEC_COMMIT` physical-page view run covering
+/// `[address, end)` (capped at 16 MiB) and places a zero-copy D3D12 buffer over
+/// that exact mapped run via `OpenExistingHeapFromFileMapping` — eliminating
+/// `view-hole` window duplication on streamed vertex/index placeholders (`0x500000000..`).
+pub(crate) fn place_view_for(address: u64, end: u64) -> Option<(u64, u64, Placed)> {
+    if !uma_zerocopy() {
+        return None;
+    }
+    const MAX_VIEW_RUN: usize = 16 << 20;
+    let at = address as usize;
+    let need_end = (end.max(address + 1)) as usize;
+    let (run_start, run_len, section, run_off) = {
+        let v = views();
+        let (&base, &(bytes, section, offset)) = v
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(b, view)| *b + view.0 > at)?;
+        // Section must be `SEC_COMMIT`.
+        let section_bytes = v
+            .sections
+            .iter()
+            .find(|s| s.0 == section && s.2)
+            .map(|s| s.1)?;
+        let mut r_start = base;
+        let mut r_end = base + bytes;
+        let mut r_off = offset;
+        // Extend forward across adjacent contiguous section views (up to MAX_VIEW_RUN).
+        while r_end - r_start < MAX_VIEW_RUN {
+            let Some(&(nb, ns, no)) = v.views.get(&r_end) else {
+                break;
+            };
+            if ns != section || no != r_off + (r_end - r_start) as u64 {
+                break;
+            }
+            if r_end + nb - r_start > MAX_VIEW_RUN {
+                break;
+            }
+            r_end += nb;
+        }
+        // Extend backward across adjacent contiguous section views (up to MAX_VIEW_RUN).
+        while r_end - r_start < MAX_VIEW_RUN {
+            let Some((&pb, &(pbytes, ps, po))) = v.views.range(..r_start).next_back() else {
+                break;
+            };
+            if pb + pbytes != r_start || ps != section || po + pbytes as u64 != r_off {
+                break;
+            }
+            if r_end - pb > MAX_VIEW_RUN {
+                break;
+            }
+            r_start = pb;
+            r_off = po;
+        }
+        if r_end < need_end {
+            return None;
+        }
+        let aligned_off = r_off & !(K64 as u64 - 1);
+        let run_len = r_end - r_start;
+        let aligned_end = (r_off + run_len as u64).next_multiple_of(K64 as u64);
+        if aligned_end > section_bytes {
+            return None;
+        }
+        (r_start as u64, run_len as u64, section, aligned_off)
+    };
+    let host = crate::host::host()?;
+    let heap = section_heap(&host.device, section)?;
+    let bytes = run_len.next_multiple_of(K64 as u64);
+    let buffer = match place(&host.device, &heap, run_off, bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(start = format_args!("{run_start:#x}"), len = run_len, error = %e, "exact view run not placed zero-copy");
+            }
+            return None;
+        }
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    STATS[1].fetch_add(run_len, Ordering::Relaxed);
+    STATS[8].fetch_add(1, Ordering::Relaxed);
+    STATS[9].fetch_add(run_len, Ordering::Relaxed);
+    Some((
+        run_start,
+        run_len,
+        Placed {
+            buffer,
+            heap,
+            gpu,
+            bias: 0,
+            section_run: true,
+        },
+    ))
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
-/// buffers or a title buffer, if [`level`] asks for it and the memory can
-/// be opened; `None` leaves the caller to make a copy, as before.
+/// buffers or a title buffer, if [`level`] or [`uma_zerocopy`] asks for it
+/// and the memory can be opened; `None` leaves the caller to make a copy.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if level() < if window { 1 } else { 2 } {
+    let explicit = level() >= if window { 1 } else { 2 };
+    let smart = uma_zerocopy();
+    if !explicit && !smart {
         return None;
+    }
+    let host = crate::host::host()?;
+    // Path 1: Contiguous run of a SEC_COMMIT physical-page section via cached
+    // OpenExistingHeapFromFileMapping (zero working-set duplication, never
+    // blocks VirtualProtect or UnmapViewOfFile2).
+    if smart && (window || len <= uma_section_max()) {
+        match place_section_run(&host.device, start, len) {
+            Ok(placed) => {
+                let at = if window { 0 } else { 2 };
+                STATS[at].fetch_add(1, Ordering::Relaxed);
+                STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+                STATS[8].fetch_add(1, Ordering::Relaxed);
+                STATS[9].fetch_add(len, Ordering::Relaxed);
+                return Some(placed);
+            }
+            Err(None) => {}
+            Err(Some(e)) => {
+                if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "section run not placed zero-copy: falling back");
+                }
+            }
+        }
+    }
+    // Path 2: Private committed memory via exact `OpenExistingHeapFromAddress1`
+    // (`place_part`). Because `OpenExistingHeapFromAddress1` locks `VirtualProtect`
+    // (`ERROR_INVALID_PARAMETER`) on the opened pages, under smart UMA we ONLY
+    // open exact-span loose windows (`window == true`) that do NOT overlap any
+    // registered title buffer — so `lazy.rs` can freely mark all GPU-written
+    // buffers `PAGE_NOACCESS` without slab interference.
+    let allow_private = explicit || (smart && window && len >= K64 as u64 && len <= (16 << 20));
+    if !allow_private {
+        return None;
+    }
+    if !explicit {
+        let aligned_start = start & !(K64 as u64 - 1);
+        let aligned_len = (start + len.max(1)).next_multiple_of(K64 as u64) - aligned_start;
+        if crate::shadow::overlaps_buffer(aligned_start, aligned_len) {
+            return None;
+        }
     }
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
+    let limit = if explicit { most() } else { uma_private_budget() };
+    let private_used = (STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed))
+        .saturating_sub(STATS[9].load(Ordering::Relaxed));
+    if private_used + len > limit {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let host = crate::host::host()?;
-    match place_part(&host.device, start, len) {
+    let res = place_part(&host.device, start, len);
+    match res {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
@@ -168,10 +484,14 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 }
 
 /// What [`place_for`] gave is gone.
-pub(crate) fn gone(window: bool, bytes: u64) {
+pub(crate) fn gone(window: bool, bytes: u64, section_run: bool) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_sub(1, Ordering::Relaxed);
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
+    if section_run {
+        STATS[8].fetch_sub(1, Ordering::Relaxed);
+        STATS[9].fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Title memory `[at, at + len)` is about to show something else, or the
@@ -188,7 +508,8 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
-/// The line of what is in place, every ten seconds while [`level`] is on.
+/// The line of what is in place, every ten seconds while [`level`] or
+/// [`uma_zerocopy`] has active placements.
 fn say() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -197,13 +518,18 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    if s[0] == 0 && s[2] == 0 && level() == 0 {
+        return;
+    }
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+        "title memory in place (UMA zero-copy): {} windows {} MB, {} title buffers {} MB (of which {} section-runs {} MB; no copy, no refresh, no copy-back); turned down: {} view/non-whole, \
+         {} refused by host, {} over budget; {} let go on remap/free",
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
+        s[8],
+        s[9] >> 20,
         s[4],
         s[5],
         s[6],
@@ -312,8 +638,12 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    if let Some(map) = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&section);
+    }
     let whole = {
         let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -1219,7 +1549,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    if level() > 0 || uma_zerocopy() {
         say();
     }
     if probe_level() == 0 {

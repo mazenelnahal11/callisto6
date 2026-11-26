@@ -6,24 +6,47 @@
 //! alone, and nobody but shaders may read it.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
-/// Of a copy, each way (up, fetched): bytes, and the pieces (64 KiB).
-#[derive(Default)]
-struct Moved {
-    bytes: [u64; 2],
-    pieces: [HashSet<u32>; 2],
+/// Whether runtime per-buffer traffic profiling is enabled (`VICTORY_TRAFFIC=1`).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            || std::env::var_os("VICTORY_TRAFFIC").is_some_and(|v| v == "1")
+    })
 }
 
-pub(super) const UP: usize = 0;
-pub(super) const FETCHED: usize = 1;
+/// Of a copy, each way (up, fetched, refresh): bytes, pieces (64 KiB), and tags.
+#[derive(Default)]
+struct Moved {
+    bytes: [u64; 3],
+    pieces: [HashSet<u32>; 3],
+    carded: bool,
+    window: bool,
+}
+
+pub(crate) const UP: usize = 0;
+pub(crate) const FETCHED: usize = 1;
+pub(crate) const REFRESH: usize = 2;
 
 static MOVED: Mutex<Option<HashMap<(u64, u64), Moved>>> = Mutex::new(None);
 
 /// Offsets `ranges` of the copy of `span` (title address, bytes) went `way`.
-pub(super) fn moved(way: usize, span: (u64, u64), ranges: impl Iterator<Item = (usize, usize)>) {
+pub(crate) fn moved(
+    way: usize,
+    span: (u64, u64),
+    carded: bool,
+    window: bool,
+    ranges: impl Iterator<Item = (usize, usize)>,
+) {
+    if !on() {
+        return;
+    }
     let mut all = MOVED.lock().unwrap_or_else(|e| e.into_inner());
     let m = all.get_or_insert_with(Default::default).entry(span).or_default();
+    m.carded |= carded;
+    m.window |= window;
     // (Thousands of runs lie in one piece, one after the other.)
     let mut last = u32::MAX;
     for (from, to) in ranges.filter(|r| r.0 < r.1) {
@@ -36,11 +59,29 @@ pub(super) fn moved(way: usize, span: (u64, u64), ranges: impl Iterator<Item = (
     }
 }
 
+fn mem_tag(start: u64, len: u64) -> &'static str {
+    match crate::inplace::cover(start as usize, len as usize) {
+        crate::inplace::Cover::Run(..) => "view-run",
+        crate::inplace::Cover::Scattered => "view-scat",
+        crate::inplace::Cover::Holes => "view-hole",
+        crate::inplace::Cover::None => {
+            if crate::inplace::private_whole(start as usize, len as usize) {
+                "priv-whole"
+            } else {
+                "priv-part/other"
+            }
+        }
+    }
+}
+
 /// For the log, over `frames` frames.
-pub(super) fn line(frames: f64) {
+pub(crate) fn line(frames: f64) {
+    if !on() {
+        return;
+    }
     let all = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut all: Vec<_> = all.into_iter().collect();
-    all.sort_by_key(|(_, m)| std::cmp::Reverse(m.bytes[0] + m.bytes[1]));
+    all.sort_by_key(|(_, m)| std::cmp::Reverse(m.bytes[0] + m.bytes[1] + m.bytes[2]));
     let mb = |b: u64| b as f64 / 1e6 / frames.max(1.0);
     let sum = |way: usize| all.iter().map(|(_, m)| m.bytes[way]).sum::<u64>();
     // Copies that only move one way.
@@ -52,22 +93,29 @@ pub(super) fn line(frames: f64) {
         mb(crate::shadow::ECHO[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
     );
     tracing::info!(
-        "bytes of host copies over the bus per frame: {:.1} MB up ({:.1} of copies nothing was fetched from), {:.1} MB fetched \
-         ({:.1} of copies nothing was sent up to), {} copies; the most:",
+        "TRAFFIC per frame: refresh {:.1} MB, card_up {:.1} MB ({:.1} up-only), fetched {:.1} MB ({:.1} fetch-only), {} copies; top 16:",
+        mb(sum(REFRESH)),
         mb(sum(UP)),
         mb(only(UP)),
         mb(sum(FETCHED)),
         mb(only(FETCHED)),
         all.len()
     );
-    for ((start, len), m) in all.into_iter().take(8) {
+    for ((start, len), m) in all.into_iter().take(16) {
         let both = m.pieces[0].intersection(&m.pieces[1]).count();
+        let ref_fetch = m.pieces[2].intersection(&m.pieces[1]).count();
         tracing::info!(
-            "  {start:#x}+{len:#x}: {:.2} MB up in {} different pieces, {:.2} MB fetched in {}, {both} of them both ways",
+            "  {start:#x}+{len:#x} ({:.1}MB) [{}|{}|{}]: ref={:.2}MB ({}p) up={:.2}MB ({}p) fetch={:.2}MB ({}p) both_up_f={both} both_ref_f={ref_fetch}",
+            len as f64 / 1048576.0,
+            if m.carded { "card" } else { "shared" },
+            if m.window { "win" } else { "buf" },
+            mem_tag(start, len),
+            mb(m.bytes[2]),
+            m.pieces[2].len(),
             mb(m.bytes[0]),
             m.pieces[0].len(),
             mb(m.bytes[1]),
-            m.pieces[1].len()
+            m.pieces[1].len(),
         );
     }
 }

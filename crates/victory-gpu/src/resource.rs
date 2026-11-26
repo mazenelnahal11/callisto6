@@ -937,6 +937,14 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// Non-zero when allocated on Windows via `VirtualAlloc(..., MEM_WRITE_WATCH)`
+    /// so `GetWriteWatch` tracks CPU writes at 4 KiB hardware granularity instead
+    /// of falling back to full-buffer `NOT_WATCHED` copies every frame.
+    #[cfg(windows)]
+    watched_len: usize,
+    /// True when registered as a D3D12 `DEFAULT` GPU-only heap in `crate::lazy`.
+    #[cfg(windows)]
+    gpu_only: bool,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -1014,6 +1022,10 @@ impl Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            #[cfg(windows)]
+            watched_len: 0,
+            #[cfg(windows)]
+            gpu_only: false,
         })
     }
 
@@ -1026,6 +1038,58 @@ impl Memory {
         self.ptr.as_ptr() as u64
     }
 
+    #[cfg(windows)]
+    fn alloc_watched(size: usize, align: usize) -> Option<(NonNull<u8>, usize)> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+            MEM_EXTENDED_PARAMETER_0, MEM_EXTENDED_PARAMETER_1, MEM_RESERVE,
+            MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc, VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let total = size.checked_next_multiple_of(KIB_64 as usize)?;
+        let raw = if align <= KIB_64 as usize {
+            // SAFETY: `VirtualAlloc` returns 64 KiB-aligned zeroed pages.
+            unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    total,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            }
+        } else {
+            let mut req = MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: std::ptr::null_mut(),
+                HighestEndingAddress: std::ptr::null_mut(),
+                Alignment: align,
+            };
+            let mut param = MEM_EXTENDED_PARAMETER {
+                Anonymous1: MEM_EXTENDED_PARAMETER_0 {
+                    _bitfield: MemExtendedParameterAddressRequirements as u64,
+                },
+                Anonymous2: MEM_EXTENDED_PARAMETER_1 {
+                    Pointer: (&raw mut req).cast(),
+                },
+            };
+            // SAFETY: valid extended parameter describing power-of-two alignment.
+            unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    total,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                    &raw mut param,
+                    1,
+                )
+            }
+        };
+        let ptr = NonNull::new(raw.cast::<u8>())?;
+        crate::watch::title_memory_allocated(ptr.as_ptr() as usize, total);
+        Some((ptr, total))
+    }
+
     fn new(info: AllocationInfo) -> Result<Memory, HRESULT> {
         let layout = usize::try_from(info.size)
             .ok()
@@ -1033,6 +1097,25 @@ impl Memory {
             .filter(|&(size, _)| size > 0)
             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
             .ok_or(E_INVALIDARG)?;
+        #[cfg(windows)]
+        if layout.size() >= KIB_64 as usize
+            && let Some((ptr, watched_len)) = Memory::alloc_watched(layout.size(), layout.align())
+        {
+            if info.size >= 32 << 20 {
+                tracing::info!(
+                    mb = info.size >> 20,
+                    at = ?ptr,
+                    "write-watched memory for the title from our allocator (a heap or a descriptor heap)"
+                );
+            }
+            return Ok(Memory {
+                ptr,
+                layout,
+                attributes: None,
+                watched_len,
+                gpu_only: false,
+            });
+        }
         // SAFETY: the size is non-zero.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
         // The big ones are named in the log: the memory line counts our own
@@ -1045,12 +1128,34 @@ impl Memory {
             ptr,
             layout,
             attributes: None,
+            #[cfg(windows)]
+            watched_len: 0,
+            #[cfg(windows)]
+            gpu_only: false,
         })
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if self.gpu_only && self.watched_len > 0 {
+                crate::lazy::unregister_gpu_only_heap(self.ptr.as_ptr() as usize, self.watched_len);
+            }
+            if self.watched_len > 0 {
+                crate::watch::title_memory_freed(self.ptr.as_ptr() as usize, self.watched_len);
+                // SAFETY: allocated with `VirtualAlloc`/`VirtualAlloc2` in `alloc_watched`.
+                unsafe {
+                    windows_sys::Win32::System::Memory::VirtualFree(
+                        self.ptr.as_ptr().cast(),
+                        0,
+                        windows_sys::Win32::System::Memory::MEM_RELEASE,
+                    );
+                }
+                return;
+            }
+        }
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -1089,10 +1194,20 @@ pub(crate) extern "system" fn create_heap(
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
     };
-    let memory = match Memory::new(info) {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut memory = match Memory::new(info) {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
+    // D3D12_HEAP_TYPE_DEFAULT (kind == 1) is GPU-only scratch/render memory
+    // (e.g. AMD FSR transient heaps). Registering it lets `crate::lazy` keep
+    // its 64 KiB blocks in VRAM with zero PCIe readback (faulting back only
+    // if title CPU ever touches it).
+    #[cfg(windows)]
+    if desc.properties.kind == 1 && memory.watched_len > 0 {
+        crate::lazy::register_gpu_only_heap(memory.address() as usize, memory.watched_len);
+        memory.gpu_only = true;
+    }
     let heap = Box::new(Heap {
         object: Object::new(&HEAP_FUNCTIONS),
         desc,

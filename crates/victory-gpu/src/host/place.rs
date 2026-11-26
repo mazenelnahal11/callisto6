@@ -89,7 +89,7 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
-        if !free {
+        if !free || self.shadow.in_place() {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
@@ -186,10 +186,10 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     }
 }
 
-/// The host copy of `[src, src + len)` if shaders write it: what it holds at
-/// a place in a list is not what title memory holds at submission.
+/// The host copy of `[src, src + len)` if shaders write it or it is zero-copy
+/// in place: what it holds at a place in a list is read directly on the GPU.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
+    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() || s.in_place())
 }
 
 impl HostList {
@@ -202,7 +202,7 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let Some(to) = crate::shadow::peek(dst as u64, len as u64) else {
             return false;
         };
         let own = shaders_own(src, len);
@@ -248,14 +248,17 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
+        let to_in_place = to.in_place();
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Placed(Placed {
-            dst,
-            src,
-            len,
-            shadow: to,
-            from: scratch.map(|s| s.2 as usize),
-        }));
+        if !to_in_place || scratch.is_some() {
+            deferred.copies.push(Step::Placed(Placed {
+                dst,
+                src,
+                len,
+                shadow: to,
+                from: scratch.map(|s| s.2 as usize),
+            }));
+        }
         deferred.title_written();
         self.changed_something();
         true

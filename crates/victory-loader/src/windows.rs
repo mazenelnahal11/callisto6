@@ -83,6 +83,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        // SAFETY: just mapped, no title code has run yet.
+        unsafe { disarm_hang_watchdog(&loaded) };
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
@@ -423,5 +425,146 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+/// Byte pattern of the title's 30-second hang-watchdog fatal crash trigger:
+/// `dec [rsp+0x28]; inc [rsp+0x28]; mov rax, [rip+disp32]; test rax, rax; jz +2; call rax; mov dword ptr [0], 0`
+/// followed by either `int3` (site 1: resets `ebx = 30`) or `xor eax, eax; int3` (site 2: resets `eax = 30`).
+/// Matches ONLY the two watchdog crash triggers across the entire executable `.text` section.
+fn find_watchdog_crash_patches(code: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    const PREFIX: &[u8] = &[
+        0xff, 0x4c, 0x24, 0x28, // dec dword ptr [rsp+0x28]
+        0xff, 0x44, 0x24, 0x28, // inc dword ptr [rsp+0x28]
+        0x48, 0x8b, 0x05, // mov rax, [rip + disp32]
+    ];
+    const SUFFIX: &[u8] = &[
+        0x48, 0x85, 0xc0, // test rax, rax
+        0x74, 0x02, // jz +2
+        0xff, 0xd0, // call rax (fatal crash callback)
+        0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov dword ptr [0], 0
+    ];
+    let mut patches = Vec::new();
+    let min_tail = PREFIX.len() + 4 + SUFFIX.len() + 1;
+    if code.len() < min_tail {
+        return patches;
+    }
+    let mut i = 0;
+    while i + min_tail <= code.len() {
+        let Some(rel) = code[i..].windows(PREFIX.len()).position(|w| w == PREFIX) else {
+            break;
+        };
+        let hit = i + rel;
+        let suf_at = hit + PREFIX.len() + 4;
+        if suf_at + SUFFIX.len() + 1 <= code.len()
+            && &code[suf_at..suf_at + SUFFIX.len()] == SUFFIX
+        {
+            let tail = suf_at + SUFFIX.len();
+            // Patch starts at `mov rax, [rip+disp32]` (hit + 8) through the trailing `int3`.
+            if code[tail] == 0xcc {
+                // Site 1: replace 26 bytes with `mov ebx, 30; nop...` -> falls into loop reset (`mov ebp, ebx`).
+                let mut repl = vec![0x90u8; 26];
+                repl[..5].copy_from_slice(&[0xbb, 0x1e, 0x00, 0x00, 0x00]);
+                patches.push((hit + 8, repl));
+                i = tail + 1;
+                continue;
+            } else if tail + 3 <= code.len() && &code[tail..tail + 3] == &[0x31, 0xc0, 0xcc] {
+                // Site 2: replace 28 bytes with `mov eax, 30; nop...` -> falls into loop reset (`mov ebp, eax`).
+                let mut repl = vec![0x90u8; 28];
+                repl[..5].copy_from_slice(&[0xb8, 0x1e, 0x00, 0x00, 0x00]);
+                patches.push((hit + 8, repl));
+                i = tail + 3;
+                continue;
+            }
+        }
+        i = hit + 1;
+    }
+    patches
+}
+
+/// Disarms the title's hardcoded 30-second hang-watchdog crash triggers in
+/// memory (`VICTORY_NO_GPU_WATCHDOG=0` keeps the original crash behavior).
+/// Without this, any >30s shader/PSO compilation or 16 GB RAM pagefile hitch
+/// triggers a deliberate null-deref crash (`*(u32*)0 = 0x4d8bd421`).
+///
+/// # Safety
+/// Must be called after `LoadLibraryExW` and before any title thread runs.
+unsafe fn disarm_hang_watchdog(loaded: &LoadedImage) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    if std::env::var_os("VICTORY_NO_GPU_WATCHDOG").is_some_and(|v| v == "0") {
+        return;
+    }
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    let base = loaded.base();
+    let mut total_patched = 0usize;
+    for sec in &loaded.info.sections {
+        if sec.characteristics & IMAGE_SCN_MEM_EXECUTE == 0 {
+            continue;
+        }
+        let len = usize::try_from(sec.virtual_size.min(sec.file_size)).unwrap_or(0);
+        if len == 0 {
+            continue;
+        }
+        let start = base + sec.rva as usize;
+        // SAFETY: mapped executable section of `loaded`, no title code running yet.
+        let code = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+        let patches = find_watchdog_crash_patches(code);
+        for (off, repl) in patches {
+            let ptr = (start + off) as *mut u8;
+            let mut old = 0u32;
+            // SAFETY: inside mapped `.text` section of `loaded`.
+            if unsafe { VirtualProtect(ptr.cast(), repl.len(), PAGE_EXECUTE_READWRITE, &mut old) } != 0 {
+                // SAFETY: writable executable slice inside `loaded`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(repl.as_ptr(), ptr, repl.len());
+                    let mut ignored = 0u32;
+                    VirtualProtect(ptr.cast(), repl.len(), old, &mut ignored);
+                    FlushInstructionCache(GetCurrentProcess(), ptr.cast(), repl.len());
+                }
+                total_patched += 1;
+            }
+        }
+    }
+    if total_patched > 0 {
+        tracing::info!(
+            sites = total_patched,
+            "disarmed title 30s hang watchdog crash triggers (VICTORY_NO_GPU_WATCHDOG=1)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::find_watchdog_crash_patches;
+
+    #[test]
+    fn matches_both_watchdog_crash_sites_precisely() {
+        let mut buf = vec![0x90u8; 128];
+        // Site 1 at offset 16 (ends with int3)
+        let site1 = [
+            0xff, 0x4c, 0x24, 0x28, 0xff, 0x44, 0x24, 0x28, 0x48, 0x8b, 0x05, 0x1a, 0x07, 0xfa, 0x04,
+            0x48, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xd0, 0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0xcc,
+        ];
+        // Site 2 at offset 64 (ends with xor eax, eax; int3)
+        let site2 = [
+            0xff, 0x4c, 0x24, 0x28, 0xff, 0x44, 0x24, 0x28, 0x48, 0x8b, 0x05, 0xa6, 0x05, 0xfa, 0x04,
+            0x48, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xd0, 0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x31, 0xc0, 0xcc,
+        ];
+        buf[16..16 + site1.len()].copy_from_slice(&site1);
+        buf[64..64 + site2.len()].copy_from_slice(&site2);
+
+        let patches = find_watchdog_crash_patches(&buf);
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0].0, 16 + 8);
+        assert_eq!(patches[0].1.len(), 26);
+        assert_eq!(&patches[0].1[..5], &[0xbb, 0x1e, 0x00, 0x00, 0x00]);
+        assert_eq!(patches[1].0, 64 + 8);
+        assert_eq!(patches[1].1.len(), 28);
+        assert_eq!(&patches[1].1[..5], &[0xb8, 0x1e, 0x00, 0x00, 0x00]);
     }
 }

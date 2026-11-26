@@ -711,7 +711,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            let written = guard_parts(first * PAGE, last * PAGE);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -974,6 +974,11 @@ static PUBLISHED: Bits = Bits::new();
 /// no view.
 static PROTECTED: Bits = Bits::new();
 
+/// Guarded blocks that currently have at least one 4 KiB sub-page opened to
+/// `PAGE_READWRITE` (`Guards::partial` with `opened_here != 0`). Checked
+/// lock-free by `put_beside` so it treats partially-opened blocks as open.
+static PARTIAL: Bits = Bits::new();
+
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
 /// block is as it was else: read-only, clean, and an asking that finds its
@@ -1016,7 +1021,7 @@ pub(crate) fn guards_any(at: usize, len: usize) -> bool {
 /// `wrapping_add`). `weight`: how much of the block's share it is.
 pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> Beside {
     use std::sync::atomic::Ordering::Relaxed;
-    if !light() || !view_guard() || !PROTECTED.any(block, block + 1) {
+    if !light() || !view_guard() || !PROTECTED.any(block, block + 1) || PARTIAL.any(block, block + 1) {
         return Beside::Cannot;
     }
     let count = put_count(block);
@@ -1378,6 +1383,15 @@ thread_local! {
     static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
+/// Whether single-view guarded 64 KiB blocks open at 4 KiB hardware sub-page
+/// granularity on write faults (`VICTORY_SUBPAGE_GUARDS=0` opens whole 64 KiB
+/// blocks, as before). Coalesces automatically to the full 64 KiB block once
+/// 4 distinct 4 KiB sub-pages fault in one refresh cycle.
+fn subpage_guards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    parts_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_SUBPAGE_GUARDS").is_none_or(|v| v != "0"))
+}
+
 struct Guards {
     /// Blocks we made read-only.
     protected: Blocks,
@@ -1394,7 +1408,7 @@ struct Guards {
     /// Blocks (first, past the last) the kernel writes now
     /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
     /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
-    /// left as they are by [`guard`], which reports them written.
+    /// left as they are by [`guard_parts`], which reports them written.
     kernel: Vec<(usize, usize)>,
     changing: Vec<(usize, usize)>,
     /// Blocks whose page is shown at other addresses too and that were made
@@ -1404,6 +1418,15 @@ struct Guards {
     aliased: Blocks,
     /// Blocks opened by a write fault, and when ([`rest`]).
     opened: std::collections::HashMap<usize, std::time::Instant, std::hash::BuildHasherDefault<PageHash>>,
+    /// Guarded 64 KiB blocks opened at 4 KiB sub-page granularity:
+    /// `(opened_here, dirty)` where bit `k` (0..16) of `opened_here` is 1 iff
+    /// sub-page `k` of THIS view is currently `PAGE_READWRITE`, and bit `k` of
+    /// `dirty` is 1 iff sub-page `k` of the underlying physical page was
+    /// written (through this view or any alias) since `guard_parts` last took
+    /// this view. Every block here is in `protected` (and `PROTECTED`) and NOT
+    /// in `clean` (nor `PUBLISHED`), so untouched sub-pages still fault and
+    /// `guard_parts` reports and re-protects only the touched 4 KiB pages.
+    partial: std::collections::HashMap<usize, (u16, u16), std::hash::BuildHasherDefault<PageHash>>,
 }
 
 impl Guards {
@@ -1440,6 +1463,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     changing: Vec::new(),
     aliased: Blocks::new(),
     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+    partial: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -1643,14 +1667,127 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         return false;
     }
     let g = guards();
-    (at / BLOCK..=(at + len - 1) / BLOCK)
-        .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
+    let end = at + len;
+    (at / BLOCK..=(end - 1) / BLOCK).all(|b| {
+        if g.clean.contains(b) || g.absent.contains(b) {
+            return false;
+        }
+        if !g.protected.contains(b) {
+            return true;
+        }
+        let Some(&(_, dirty)) = g.partial.get(&b) else {
+            return false;
+        };
+        let lo = (at.max(b * BLOCK) - b * BLOCK) / KERNEL_PAGE;
+        let hi = (end.min((b + 1) * BLOCK) - b * BLOCK).div_ceil(KERNEL_PAGE);
+        (lo..hi).all(|sub| (dirty >> sub) & 1 != 0)
+    })
 }
 
-/// For view memory: the pages of `[start, end)`'s blocks written since
-/// they were last guarded (all of a block's pages), guarding them again
-/// before the caller copies them. `None` if the memory is not a view.
+/// Re-protects only the 4 KiB sub-pages indicated by `mask` in `block` back to
+/// `PAGE_READONLY`, coalescing contiguous set bits into minimal syscalls.
+fn reprotect_subpages(block: usize, mut mask: u16) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let base = block * BLOCK;
+    while mask != 0 {
+        let first = mask.trailing_zeros() as usize;
+        let count = (mask >> first).trailing_ones() as usize;
+        let sub_addr = base + first * KERNEL_PAGE;
+        let sub_len = count * KERNEL_PAGE;
+        let mut old = 0u32;
+        // SAFETY: sub-pages of a guarded 64 KiB view block we previously made RW.
+        let ok = unsafe { VirtualProtect(sub_addr as *const _, sub_len, PAGE_READONLY, &mut old) } != 0;
+        if !ok {
+            return false;
+        }
+        if !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+            // SAFETY: restore unexpected protection (e.g. remapped code).
+            unsafe { VirtualProtect(sub_addr as *const _, sub_len, old, &mut old) };
+            return false;
+        }
+        mask &= if first + count >= PARTS { 0 } else { u16::MAX << (first + count) };
+    }
+    true
+}
+
+/// Opens a single 4 KiB sub-page of a guarded 64 KiB block (single-view or
+/// multi-view aliased) on a write fault. Returns `true` if handled at 4 KiB
+/// granularity; returns `false` when the caller should fall back to opening
+/// the entire 64 KiB block (disabled, or `>= 4` sub-pages faulted in one cycle).
+fn open_subpage(g: &mut Guards, at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if !subpage_guards() {
+        return false;
+    }
+    let block = at / BLOCK;
+    if !g.protected.contains(block) {
+        return false;
+    }
+    let sub = (at % BLOCK) / KERNEL_PAGE;
+    let bit = 1u16 << sub;
+    let (prev_open, prev_dirty) = g.partial.get(&block).copied().unwrap_or((0, 0));
+    if prev_open & bit != 0 {
+        return true;
+    }
+    let next_open = prev_open | bit;
+    let next_dirty = prev_dirty | bit;
+    let aliased = g.aliased.contains(block);
+    // Adaptive threshold: 8+ distinct 4 KiB writes (>= half the 64 KiB block)
+    // means dense sequential streaming -> promote to full 64 KiB open.
+    if next_dirty.count_ones() >= 8 {
+        return false;
+    }
+    let others: Vec<usize> = if aliased {
+        crate::inplace::pages_of(block * BLOCK)
+            .into_iter()
+            .map(|a| a / BLOCK)
+            .filter(|&o| o != block)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Clear clean/PUBLISHED on this view AND every alias BEFORE making the 4 KiB
+    // sub-page writable so no refresh can read a stale clean bit.
+    g.clean.remove(block);
+    PUBLISHED.clear(block);
+    for &other in &others {
+        g.clean.remove(other);
+        PUBLISHED.clear(other);
+    }
+    let sub_addr = block * BLOCK + sub * KERNEL_PAGE;
+    let mut old = 0u32;
+    // SAFETY: 4 KiB sub-page inside a guarded view block.
+    let ok = unsafe { VirtualProtect(sub_addr as *const _, KERNEL_PAGE, PAGE_READWRITE, &mut old) } != 0;
+    if !ok {
+        return false;
+    }
+    if !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+        // SAFETY: not a guarded read-only page; restore its original protection.
+        unsafe { VirtualProtect(sub_addr as *const _, KERNEL_PAGE, old, &mut old) };
+        return false;
+    }
+    g.partial.insert(block, (next_open, next_dirty));
+    PARTIAL.set(block);
+    for &other in &others {
+        if g.protected.contains(other) {
+            let entry = g.partial.entry(other).or_insert((0, 0));
+            entry.1 |= bit;
+        }
+    }
+    g.opened(block);
+    true
+}
+
+#[cfg(test)]
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    guard_parts(start, end).map(|v| v.into_iter().map(|(p, _)| p).collect())
+}
+
+/// For view memory: the 64 KiB pages of `[start, end)` written since they were
+/// last guarded, together with each page's 16-bit 4 KiB dirty sub-page mask
+/// (`WHOLE` for full-block opens, exact 4 KiB mask for sub-page opens),
+/// re-guarding them before the caller copies them. `None` if not a view.
+fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -1719,6 +1856,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 .filter(|&block| !crate::lazy::is_lazy(block)),
         );
     }
+    let mut out: Vec<(usize, u16)> = Vec::with_capacity(written.len());
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
@@ -1732,9 +1870,78 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             g = guards_timed();
         }
         // Told as written by this, and read by the caller after.
-        if BESIDE.take(block) {
+        let had_beside = BESIDE.take(block);
+        if had_beside {
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Some((opened_here, dirty)) = g.partial.remove(&block) {
+            if let Some((from, to)) = run.take() {
+                protect(&mut g, from, to);
+            }
+            let report = if had_beside || dirty == 0 { WHOLE } else { dirty };
+            // Check whether this block or any alias with open sub-pages is still
+            // resting after a recent write fault: if so, leave the open sub-page(s)
+            // writable so repeated writes do not re-fault, and keep it out of `clean`.
+            let peers: Vec<usize> = if view_guard() {
+                crate::inplace::pages_of(block * BLOCK)
+                    .into_iter()
+                    .map(|a| a / BLOCK)
+                    .filter(|&ob| ob != block)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let self_resting = opened_here != 0 && g.rests(block, rest);
+            let peer_resting = peers
+                .iter()
+                .any(|&ob| g.partial.get(&ob).is_some_and(|&(o, _)| o != 0) && g.rests(ob, rest));
+            if self_resting || peer_resting {
+                // Keep open sub-pages writable and marked dirty for the next asking.
+                let keep_dirty = opened_here
+                    | peers
+                        .iter()
+                        .filter_map(|&ob| g.partial.get(&ob).map(|&(o, _)| o))
+                        .fold(0u16, |a, b| a | b);
+                g.partial.insert(block, (opened_here, keep_dirty));
+                out.push((block, report));
+                continue;
+            }
+            let mut reprotected = !g.left_alone(block)
+                && !crate::lazy::is_lazy(block)
+                && reprotect_subpages(block, opened_here);
+            if reprotected {
+                PARTIAL.clear(block);
+                for &ob in &peers {
+                    if let Some((other_open, _)) = g.partial.get_mut(&ob)
+                        && *other_open != 0
+                    {
+                        let mask = *other_open;
+                        if reprotect_subpages(ob, mask) {
+                            *other_open = 0;
+                            PARTIAL.clear(ob);
+                        } else {
+                            reprotected = false;
+                        }
+                    }
+                }
+            }
+            if reprotected {
+                if cover(&mut g, block, block + 1) {
+                    g.clean.insert(block);
+                }
+                out.push((block, report));
+            } else {
+                // Re-protect failed (e.g. unmapped or left alone): drop guard cleanly.
+                g.protected.remove(block);
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                PROTECTED.clear(block);
+                PARTIAL.clear(block);
+                out.push((block, WHOLE));
+            }
+            continue;
+        }
+        out.push((block, WHOLE));
         if g.protected.contains(block) {
             // Read-only by way of another view of its page, or not clean
             // because one could not be made so. (Or clean, and bytes were put
@@ -1759,8 +1966,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     }
     drop(g);
     #[cfg(feature = "diagnostics")]
-    crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    Some(written)
+    crate::faultbook::note(crate::faultbook::What::Asked, first, last, out.len() as u64);
+    Some(out)
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -1872,6 +2079,9 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     g.aliased.insert(block);
+    if g.partial.get(&block).is_some_and(|&(opened, _)| opened != 0) {
+        return false;
+    }
     if g.protected.contains(block) {
         return true;
     }
@@ -2007,6 +2217,9 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                     // Before the first can be written.
                     g.clean.remove(other);
                     PUBLISHED.clear(other);
+                    if let Some((_, d)) = g.partial.get_mut(&other) {
+                        *d = WHOLE;
+                    }
                     continue;
                 }
                 g.aliased.remove(other);
@@ -2032,6 +2245,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     for &block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
+        g.partial.remove(&block);
+        PARTIAL.clear(block);
         PUBLISHED.clear(block);
     }
     for &block in blocks {
@@ -2527,6 +2742,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
+        g.partial.remove(&block);
+        PARTIAL.clear(block);
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
     }
@@ -2539,8 +2756,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     if len != 0 {
         crate::lazy::purge_unmapped(at, len);
+        crate::inplace::title_memory_freeing(at, len);
     } else {
         crate::lazy::purge_unmapped(at, BLOCK);
+        crate::inplace::title_memory_freeing(at, BLOCK);
     }
     let mut g = guards();
     let first = at / BLOCK;
@@ -2697,6 +2916,18 @@ pub(crate) fn install() {
             let mut g = guards();
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
+            if ours.is_none() && open_subpage(&mut g, at) {
+                drop(g);
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+                    let ns = waited.as_nanos().min(u128::from(u32::MAX)) as usize;
+                    let held = (began.elapsed() - waited).as_nanos() as u64;
+                    crate::faultbook::note(crate::faultbook::What::Fault, block, 1usize << 32 | ns, held);
+                    crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             let opened = open(&mut g, at, at + 1);
             if opened != 0 {
                 g.opened(block);
@@ -2874,6 +3105,57 @@ mod tests {
                 },
             )
         };
+    }
+
+    /// Adaptive 4 KiB hardware sub-page guards: sparse writes report only the
+    /// touched 4 KiB sub-pages, re-guard only those sub-pages, and coalesce to
+    /// a whole 64 KiB block once 4 distinct sub-pages fault in one cycle.
+    #[test]
+    fn subpage_guard_tracks_4k_writes_and_coalesces_at_four() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+        };
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK)
+        };
+        let at = view.Value as usize;
+        assert_ne!(at, 0);
+        // Initial guard makes both 64 KiB blocks read-only.
+        let init = guard_parts(at, at + 2 * BLOCK).expect("view");
+        assert_eq!(init, vec![(at / BLOCK, WHOLE), (at / BLOCK + 1, WHOLE)]);
+        assert_eq!(guard_parts(at, at + 2 * BLOCK), Some(Vec::new()));
+
+        // Write 1 byte in sub-page 2 and sub-page 11 of block 0:
+        // only bits 2 and 11 should be reported!
+        unsafe {
+            ((at + 2 * KERNEL_PAGE + 17) as *mut u8).write_volatile(0xAB);
+            ((at + 11 * KERNEL_PAGE + 3) as *mut u8).write_volatile(0xCD);
+        }
+        assert!(written_since_taken(at + 2 * KERNEL_PAGE, 16));
+        assert!(!written_since_taken(at + 3 * KERNEL_PAGE, 16));
+        let sparse = guard_parts(at, at + 2 * BLOCK).expect("view");
+        assert_eq!(sparse, vec![(at / BLOCK, (1 << 2) | (1 << 11))]);
+        assert_eq!(guard_parts(at, at + 2 * BLOCK), Some(Vec::new()));
+
+        // Write 8 distinct sub-pages of block 1 -> adaptive threshold promotes to WHOLE.
+        for sub in 0..8usize {
+            unsafe { ((at + BLOCK + sub * KERNEL_PAGE + 8) as *mut u8).write_volatile(sub as u8) };
+        }
+        let coalesced = guard_parts(at, at + 2 * BLOCK).expect("view");
+        assert_eq!(coalesced, vec![(at / BLOCK + 1, WHOLE)]);
+        assert_eq!(guard_parts(at, at + 2 * BLOCK), Some(Vec::new()));
+
+        title_memory_unmapping(at, 2 * BLOCK);
+        unsafe { UnmapViewOfFile(view) };
     }
 
     /// A placeholder of `blocks` blocks, each its own.

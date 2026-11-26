@@ -2326,6 +2326,11 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// Title-memory ranges written directly by shaders through zero-copy
+    /// `in_place()` buffers: tracked in `Line::written` while the flight is in
+    /// the air so later CPU steps wait for the GPU write without snapshotting
+    /// or copying back.
+    in_place_written: Vec<(usize, usize)>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -3743,8 +3748,7 @@ pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
-#[cfg(feature = "diagnostics")]
-mod traffic;
+pub(crate) mod traffic;
 pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -4383,8 +4387,7 @@ impl Host {
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
-                        #[cfg(feature = "diagnostics")]
-                        traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
+                        traffic::moved(traffic::UP, shadow.span(), shadow.carded(), shadow.is_window(), ranges.iter().copied());
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
@@ -4890,9 +4893,10 @@ impl Host {
         if let Some(check) = &check {
             total = check.total;
         }
-        #[cfg(feature = "diagnostics")]
-        for (shadow, lo, hi, _) in &pieces {
-            traffic::moved(traffic::FETCHED, shadow.span(), std::iter::once((*lo, *hi)));
+        if traffic::on() {
+            for (shadow, lo, hi, _) in &pieces {
+                traffic::moved(traffic::FETCHED, shadow.span(), shadow.carded(), shadow.is_window(), std::iter::once((*lo, *hi)));
+            }
         }
         // The sends these flights ran behind, all a fetch on the copy queue
         // is known to have run behind.
@@ -5955,7 +5959,9 @@ impl Host {
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                let d = list.deferred();
+                texture_back_ranges.extend(d.texture_backs.iter().map(crate::texback::Back::range));
+                texture_back_ranges.extend(d.in_place_written.iter().copied());
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
@@ -7150,6 +7156,20 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        }
+    }
+
+    /// Records that shaders on this list write `[address, address + len)` of a
+    /// zero-copy `in_place()` buffer directly in title memory so `VICTORY_RELAY`
+    /// keeps later CPU reads ordered behind this flight.
+    pub(crate) fn defer_in_place_write(&self, address: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = address.saturating_add(len);
+        let mut deferred = self.deferred();
+        if !deferred.in_place_written.contains(&(address, end)) {
+            deferred.in_place_written.push((address, end));
         }
     }
 
@@ -9133,6 +9153,9 @@ impl Meter {
                 );
             }
             crate::lazy::log(frames);
+            if traffic::on() {
+                traffic::line(frames);
+            }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -9172,7 +9195,6 @@ impl Meter {
                     put[2] / 1e6,
                     put[3]
                 );
-                traffic::line(self.copy_stats_frames as f64);
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(

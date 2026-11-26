@@ -158,6 +158,14 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         });
                     }
                 }
+                for &(from, to) in &flight.texture_back_ranges {
+                    out.push(Writer {
+                        shadow: None,
+                        from,
+                        to,
+                        copy: false,
+                    });
+                }
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
             Late::Write(at, _, bytes) => out.push(Writer {

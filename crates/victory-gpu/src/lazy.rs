@@ -26,7 +26,7 @@
 #![cfg(windows)]
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows_sys::Win32::System::Memory::{
@@ -41,14 +41,18 @@ const MIN_BUFFER_LEN: u64 = 64 << 10;
 /// Number of consecutive GPU shader-write cycles with zero CPU writes before a
 /// 64 KiB block is promoted to `LAZY_GPU_RESIDENT` (`PAGE_NOACCESS`). Prevents
 /// cold-start fault storms on dynamic CPU/GPU ring buffers during scene load.
-const COLD_STREAK: u16 = 4;
+/// Number of consecutive pure-GPU writes with zero CPU writes required for a
+/// 1st-strike faulted/cooling block to re-enter `LAZY_GPU_RESIDENT` VRAM.
+/// A 2nd fault or mismatch permanently pins the block in `HOT_BITS` so truly
+/// CPU-read/written buffers never thrash `VirtualProtect` or `LAZY_MAP`.
+const COOLDOWN_STREAK: u16 = 256;
 /// Number of consecutive GPU `CARD_COMPARE` cycles with zero GPU diffs AND zero
 /// CPU writes before proactively promoting an unchanged block inside a declared
 /// GPU-written heap to `LAZY_GPU_RESIDENT` so future frames skip hashing it.
 /// Must be >1 full frame's worth of submissions (~16-28/frame) so blocks are
 /// never proactively promoted mid-frame during the very first 3D frame before
 /// cross-queue barrier / fence wait addresses are pinned CPU-hot.
-const COLD_UNCHANGED_STREAK: u16 = 48;
+const COLD_UNCHANGED_STREAK: u16 = 96;
 /// Number of frames to wait after the first shader-written lazy block appears
 /// before enabling proactive zero-compare promotion, ensuring all scene-init
 /// fences, cross-queue barriers, and thin-list wait addresses are pinned hot.
@@ -57,55 +61,205 @@ const PROACTIVE_WARMUP_FRAMES: u64 = 15;
 /// any one-time warmup fault hitch on read-only CPU data sharing a GPU heap.
 const MAX_PROACTIVE_PER_FRAME: u64 = 64;
 
-/// Sparse lock-free atomic bitset keyed by 64 KiB block index (`addr >> 16`).
-/// Each chunk covers 4096 blocks (256 MiB of virtual address space) with 64
-/// `AtomicU64` words. Reads are lock-free once a chunk exists.
+/// 3-level wait-free radix index decomposition for 64 KiB block indices
+/// (`block = addr >> 16`, covering 128 TiB user VA space: 11 + 8 + 12 = 31 bits).
+const RADIX_L0_BITS: usize = 11; // 2048 entries * 64 GiB = 128 TiB
+const RADIX_L1_BITS: usize = 8; // 256 entries * 256 MiB = 64 GiB
+const RADIX_L2_BITS: usize = 12; // 4096 blocks * 64 KiB = 256 MiB
+const RADIX_L0_LEN: usize = 1 << RADIX_L0_BITS;
+const RADIX_L1_LEN: usize = 1 << RADIX_L1_BITS;
+const RADIX_L2_LEN: usize = 1 << RADIX_L2_BITS;
+
+/// Wait-free lock-free sparse atomic bitset keyed by 64 KiB block index.
+/// Reads perform zero locks and zero atomic RMWs (3 pointer loads + 1 atomic load).
 struct BitTable {
-    chunks: RwLock<HashMap<usize, &'static [AtomicU64; 64]>>,
+    l0: Box<[AtomicPtr<[AtomicPtr<[AtomicU64; 64]>; RADIX_L1_LEN]>; RADIX_L0_LEN]>,
 }
 
 impl BitTable {
     fn new() -> Self {
-        Self {
-            chunks: RwLock::new(HashMap::new()),
-        }
+        let l0 = vec![0usize; RADIX_L0_LEN]
+            .into_iter()
+            .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self { l0 }
     }
 
     #[inline]
     fn get(&self, block: usize) -> bool {
-        let chunk_idx = block >> 12;
+        let i0 = block >> (RADIX_L1_BITS + RADIX_L2_BITS);
+        if i0 >= RADIX_L0_LEN {
+            return false;
+        }
+        let p1 = self.l0[i0].load(Ordering::Acquire);
+        if p1.is_null() {
+            return false;
+        }
+        let i1 = (block >> RADIX_L2_BITS) & (RADIX_L1_LEN - 1);
+        // SAFETY: L1 tables are leaked for the lifetime of the process once published.
+        let p2 = unsafe { (*p1)[i1].load(Ordering::Acquire) };
+        if p2.is_null() {
+            return false;
+        }
         let word = (block >> 6) & 63;
         let bit = 1u64 << (block & 63);
-        let map = self.chunks.read().unwrap_or_else(|e| e.into_inner());
-        map.get(&chunk_idx)
-            .is_some_and(|c| c[word].load(Ordering::Acquire) & bit != 0)
+        // SAFETY: L2 chunks are leaked for the lifetime of the process once published.
+        unsafe { (*p2)[word].load(Ordering::Acquire) & bit != 0 }
     }
 
     fn set(&self, block: usize, value: bool) {
-        let chunk_idx = block >> 12;
+        let i0 = block >> (RADIX_L1_BITS + RADIX_L2_BITS);
+        if i0 >= RADIX_L0_LEN {
+            return;
+        }
+        let mut p1 = self.l0[i0].load(Ordering::Acquire);
+        if p1.is_null() {
+            if !value {
+                return;
+            }
+            let fresh: Box<[AtomicPtr<[AtomicU64; 64]>; RADIX_L1_LEN]> = (0..RADIX_L1_LEN)
+                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!());
+            let raw = Box::into_raw(fresh);
+            match self.l0[i0].compare_exchange(std::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => p1 = raw,
+                Err(existing) => {
+                    // SAFETY: `raw` was never published.
+                    unsafe { drop(Box::from_raw(raw)) };
+                    p1 = existing;
+                }
+            }
+        }
+        let i1 = (block >> RADIX_L2_BITS) & (RADIX_L1_LEN - 1);
+        // SAFETY: `p1` is a valid leaked L1 table.
+        let slot1 = unsafe { &(*p1)[i1] };
+        let mut p2 = slot1.load(Ordering::Acquire);
+        if p2.is_null() {
+            if !value {
+                return;
+            }
+            let fresh = Box::into_raw(Box::new([const { AtomicU64::new(0) }; 64]));
+            match slot1.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => p2 = fresh,
+                Err(existing) => {
+                    // SAFETY: `fresh` was never published.
+                    unsafe { drop(Box::from_raw(fresh)) };
+                    p2 = existing;
+                }
+            }
+        }
         let word = (block >> 6) & 63;
         let bit = 1u64 << (block & 63);
-        let chunk = {
-            let map = self.chunks.read().unwrap_or_else(|e| e.into_inner());
-            map.get(&chunk_idx).copied()
-        };
-        let chunk = match chunk {
-            Some(c) => c,
-            None => {
-                if !value {
-                    return;
-                }
-                let mut map = self.chunks.write().unwrap_or_else(|e| e.into_inner());
-                *map.entry(chunk_idx).or_insert_with(|| {
-                    Box::leak(Box::new([const { AtomicU64::new(0) }; 64]))
-                })
-            }
-        };
+        // SAFETY: `p2` is a valid leaked L2 chunk.
+        let atomic = unsafe { &(*p2)[word] };
         if value {
-            chunk[word].fetch_or(bit, Ordering::Release);
+            atomic.fetch_or(bit, Ordering::Release);
         } else {
-            chunk[word].fetch_and(!bit, Ordering::Release);
+            atomic.fetch_and(!bit, Ordering::Release);
         }
+    }
+}
+
+/// Wait-free lock-free sparse table mapping each 64 KiB block index to its
+/// owning `shadow_id` (`0` = not lazy). Allows `is_lazy` and `is_owned_by` to
+/// run 100,000+ times/frame across 6 refresh threads with zero `RwLock` or
+/// `BTreeMap` contention.
+struct OwnerTable {
+    l0: Box<[AtomicPtr<[AtomicPtr<[AtomicU64; RADIX_L2_LEN]>; RADIX_L1_LEN]>; RADIX_L0_LEN]>,
+}
+
+impl OwnerTable {
+    fn new() -> Self {
+        let l0 = vec![0usize; RADIX_L0_LEN]
+            .into_iter()
+            .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self { l0 }
+    }
+
+    #[inline]
+    fn get(&self, block: usize) -> u64 {
+        let i0 = block >> (RADIX_L1_BITS + RADIX_L2_BITS);
+        if i0 >= RADIX_L0_LEN {
+            return 0;
+        }
+        let p1 = self.l0[i0].load(Ordering::Acquire);
+        if p1.is_null() {
+            return 0;
+        }
+        let i1 = (block >> RADIX_L2_BITS) & (RADIX_L1_LEN - 1);
+        // SAFETY: L1 tables are leaked for the lifetime of the process.
+        let p2 = unsafe { (*p1)[i1].load(Ordering::Acquire) };
+        if p2.is_null() {
+            return 0;
+        }
+        let i2 = block & (RADIX_L2_LEN - 1);
+        // SAFETY: L2 chunks are leaked for the lifetime of the process.
+        unsafe { (*p2)[i2].load(Ordering::Acquire) }
+    }
+
+    fn set(&self, block: usize, owner_id: u64) {
+        let i0 = block >> (RADIX_L1_BITS + RADIX_L2_BITS);
+        if i0 >= RADIX_L0_LEN {
+            return;
+        }
+        let mut p1 = self.l0[i0].load(Ordering::Acquire);
+        if p1.is_null() {
+            if owner_id == 0 {
+                return;
+            }
+            let fresh: Box<[AtomicPtr<[AtomicU64; RADIX_L2_LEN]>; RADIX_L1_LEN]> = (0..RADIX_L1_LEN)
+                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!());
+            let raw = Box::into_raw(fresh);
+            match self.l0[i0].compare_exchange(std::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => p1 = raw,
+                Err(existing) => {
+                    // SAFETY: `raw` was never published.
+                    unsafe { drop(Box::from_raw(raw)) };
+                    p1 = existing;
+                }
+            }
+        }
+        let i1 = (block >> RADIX_L2_BITS) & (RADIX_L1_LEN - 1);
+        // SAFETY: `p1` is a valid leaked L1 table.
+        let slot1 = unsafe { &(*p1)[i1] };
+        let mut p2 = slot1.load(Ordering::Acquire);
+        if p2.is_null() {
+            if owner_id == 0 {
+                return;
+            }
+            let fresh: Box<[AtomicU64; RADIX_L2_LEN]> = (0..RADIX_L2_LEN)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!());
+            let raw = Box::into_raw(fresh);
+            match slot1.compare_exchange(std::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => p2 = raw,
+                Err(existing) => {
+                    // SAFETY: `raw` was never published.
+                    unsafe { drop(Box::from_raw(raw)) };
+                    p2 = existing;
+                }
+            }
+        }
+        let i2 = block & (RADIX_L2_LEN - 1);
+        // SAFETY: `p2` is a valid leaked L2 chunk.
+        unsafe { (*p2)[i2].store(owner_id, Ordering::Release) };
     }
 }
 
@@ -118,18 +272,47 @@ struct LazyEntry {
     aliases: Vec<usize>,
 }
 
-static LAZY_BITS: OnceLock<BitTable> = OnceLock::new();
+static LAZY_OWNERS: OnceLock<OwnerTable> = OnceLock::new();
 static HOT_BITS: OnceLock<BitTable> = OnceLock::new();
-/// Tracks blocks materialized once by `materialize_range` (`copy_mapped` /
-/// `read_into`): a one-time scene-load copy does not permanently ban a block
-/// from VRAM residency; a second hit promotes it permanently to `CPU_HOT`.
-static MAT_ONCE_BITS: OnceLock<BitTable> = OnceLock::new();
+/// 1st-strike cooling blocks (faulted once, e.g. during scene load): after
+/// `COOLDOWN_STREAK` consecutive pure-GPU writes with zero CPU writes they
+/// automatically re-enter VRAM residency (`RETRIED_BITS` is set so a 2nd fault
+/// permanently pins them in `HOT_BITS`).
+static COOLING_BITS: OnceLock<BitTable> = OnceLock::new();
+static RETRIED_BITS: OnceLock<BitTable> = OnceLock::new();
 static LAZY_MAP: OnceLock<RwLock<BTreeMap<usize, LazyEntry>>> = OnceLock::new();
 static STREAKS: OnceLock<Mutex<HashMap<usize, (u64, u16)>>> = OnceLock::new();
 static STRIPES: OnceLock<[Mutex<()>; 64]> = OnceLock::new();
 /// Serializes multi-view aliased page protect/materialize transitions so
 /// lock ordering never cycles across different stripe indices.
 static ALIAS_LOCK: Mutex<()> = Mutex::new(());
+
+/// Title-created D3D12 `DEFAULT` GPU-only heap ranges `(base, end)` that are
+/// backed by private `MEM_WRITE_WATCH` memory (no section alias) and safe to
+/// keep purely GPU-resident in VRAM with demand fault fallback.
+static GPU_ONLY_HEAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+pub(crate) fn register_gpu_only_heap(base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = base.saturating_add(len);
+    let mut heaps = GPU_ONLY_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+    heaps.push((base, end));
+}
+
+pub(crate) fn unregister_gpu_only_heap(base: usize, len: usize) {
+    let end = base.saturating_add(len);
+    let mut heaps = GPU_ONLY_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = heaps.iter().position(|&r| r == (base, end)) {
+        heaps.swap_remove(i);
+    }
+}
+
+fn is_gpu_only_heap(addr: usize) -> bool {
+    let heaps = GPU_ONLY_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps.iter().any(|&(lo, hi)| addr >= lo && addr < hi)
+}
 
 static ACTIVE_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static PROMOTED_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -168,8 +351,8 @@ pub(crate) fn note_cpu_write(block: usize) {
 }
 
 #[inline]
-fn lazy_bits() -> &'static BitTable {
-    LAZY_BITS.get_or_init(BitTable::new)
+fn lazy_owners() -> &'static OwnerTable {
+    LAZY_OWNERS.get_or_init(OwnerTable::new)
 }
 
 #[inline]
@@ -178,8 +361,13 @@ fn hot_bits() -> &'static BitTable {
 }
 
 #[inline]
-fn mat_once_bits() -> &'static BitTable {
-    MAT_ONCE_BITS.get_or_init(BitTable::new)
+fn cooling_bits() -> &'static BitTable {
+    COOLING_BITS.get_or_init(BitTable::new)
+}
+
+#[inline]
+fn retried_bits() -> &'static BitTable {
+    RETRIED_BITS.get_or_init(BitTable::new)
 }
 
 #[inline]
@@ -211,7 +399,7 @@ pub(crate) fn zero_compare_on() -> bool {
 
 #[inline]
 pub(crate) fn is_lazy(block: usize) -> bool {
-    ACTIVE_BLOCKS.load(Ordering::Relaxed) > 0 && lazy_bits().get(block)
+    ACTIVE_BLOCKS.load(Ordering::Relaxed) > 0 && lazy_owners().get(block) != 0
 }
 
 #[inline]
@@ -220,12 +408,10 @@ pub(crate) fn is_hot(block: usize) -> bool {
 }
 
 /// True when `block` is currently GPU-resident and owned by `shadow_id`.
+/// Completely wait-free (zero `RwLock` or `BTreeMap` lookups).
+#[inline]
 pub(crate) fn is_owned_by(block: usize, shadow_id: u64) -> bool {
-    if !is_lazy(block) {
-        return false;
-    }
-    let map = lazy_map().read().unwrap_or_else(|e| e.into_inner());
-    map.get(&block).is_some_and(|e| e.shadow_id == shadow_id)
+    ACTIVE_BLOCKS.load(Ordering::Relaxed) > 0 && lazy_owners().get(block) == shadow_id
 }
 
 /// Checks if the entire 64 KiB block at `addr` is committed RW/RO user memory.
@@ -276,13 +462,14 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
         REJECTED[1].fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    // Fast path: already GPU-resident for this exact shadow.
-    if is_lazy(block) {
-        let same = {
-            let map = lazy_map().read().unwrap_or_else(|e| e.into_inner());
-            map.get(&block).is_some_and(|e| e.shadow_id == shadow.id())
-        };
-        if same {
+    // Fast path: wait-free check if already GPU-resident for this exact shadow.
+    let existing_owner = if ACTIVE_BLOCKS.load(Ordering::Relaxed) > 0 {
+        lazy_owners().get(block)
+    } else {
+        0
+    };
+    if existing_owner != 0 {
+        if existing_owner == shadow.id() {
             SKIPPED_FETCHES.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -293,22 +480,50 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
 
     // Require COLD_STREAK consecutive GPU writes without any CPU write before
     // marking PAGE_NOACCESS so dynamic CPU/GPU ring buffers never fault during
-    // scene load.
-    {
+    // scene load. Explicit D3D12 `DEFAULT` GPU-only heaps (e.g. FSR transient
+    // scratch heaps) promote immediately on the first GPU write unless they
+    // have already been cooled/retried. Blocks that took a 1st-strike fault or
+    // staging mismatch (`COOLING_BITS`) must complete `COOLDOWN_STREAK`
+    // consecutive pure-GPU writes before retrying.
+    let cooling = cooling_bits().get(block);
+    let retried = retried_bits().get(block);
+    let needed_streak = if cooling {
+        COOLDOWN_STREAK
+    } else if is_gpu_only_heap(title_addr) && !retried {
+        1
+    } else {
+        4
+    };
+    if needed_streak > 1 {
         let mut map = streaks().lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(block).or_insert((shadow.id(), 0));
         if entry.0 != shadow.id() {
             *entry = (shadow.id(), 1);
-            REJECTED[2].fetch_add(1, Ordering::Relaxed);
+            REJECTED[if cooling { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         entry.1 = entry.1.saturating_add(1);
-        if entry.1 < COLD_STREAK {
-            REJECTED[2].fetch_add(1, Ordering::Relaxed);
+        if entry.1 < needed_streak {
+            REJECTED[if cooling { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         map.remove(&block);
     }
+
+    // Helper for 2-strike backoff on staging mismatch so CPU-written dynamic
+    // blocks never thrash VirtualProtect or LAZY_MAP every frame.
+    let backoff_mismatch = |blocks: &[usize]| {
+        if retried || cooling {
+            for &b in blocks {
+                cooling_bits().set(b, false);
+                hot_bits().set(b, true);
+            }
+        } else {
+            for &b in blocks {
+                cooling_bits().set(b, true);
+            }
+        }
+    };
 
     // Ensure the dedicated COPY-queue demand fetcher is initialized on this
     // normal worker thread BEFORE any block becomes PAGE_NOACCESS.
@@ -322,12 +537,9 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
         REJECTED[1].fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    if is_lazy(block) {
-        let same = {
-            let map = lazy_map().read().unwrap_or_else(|e| e.into_inner());
-            map.get(&block).is_some_and(|e| e.shadow_id == shadow.id())
-        };
-        if same {
+    let owner_locked = lazy_owners().get(block);
+    if owner_locked != 0 {
+        if owner_locked == shadow.id() {
             SKIPPED_FETCHES.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -378,6 +590,13 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
                 return false;
             }
         }
+        // Speculative lock-free pre-check: avoid LAZY_MAP.write() and 2x TLB
+        // shootdowns when CPU has already diverged from staging.
+        if shadow.page_was_copied(lo) && !shadow.staging_matches(lo, title_addr, BLOCK) {
+            backoff_mismatch(&alias_blocks);
+            REJECTED[2].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         {
             let mut map = lazy_map().write().unwrap_or_else(|e| e.into_inner());
             for &b in &alias_blocks {
@@ -393,29 +612,56 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
             }
         }
         for &b in &alias_blocks {
-            lazy_bits().set(b, true);
+            lazy_owners().set(b, shadow.id());
             ACTIVE_BLOCKS.fetch_add(1, Ordering::Relaxed);
         }
-        let mut protected_ok = Vec::with_capacity(alias_blocks.len());
+        // Phase 1: freeze CPU writes on all alias views via PAGE_READONLY,
+        // verify no concurrent CPU write landed while the GPU flight ran,
+        // then upgrade all alias views to PAGE_NOACCESS.
+        let mut ro_ok = Vec::with_capacity(alias_blocks.len());
+        let mut failed = false;
         for &b in &alias_blocks {
             let mut old_prot = 0u32;
-            let ok = unsafe { VirtualProtect((b * BLOCK) as *const _, BLOCK, PAGE_NOACCESS, &mut old_prot) } != 0;
+            let ok = unsafe { VirtualProtect((b * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old_prot) } != 0;
             if ok {
-                protected_ok.push(b);
+                ro_ok.push(b);
             } else {
-                // Roll back already-protected alias views.
-                for &rb in &protected_ok {
-                    let mut op = 0u32;
-                    unsafe { VirtualProtect((rb * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut op) };
+                failed = true;
+                break;
+            }
+        }
+        let identical = !failed && (!shadow.page_was_copied(lo) || shadow.staging_matches(lo, title_addr, BLOCK));
+        if identical {
+            for &b in &alias_blocks {
+                let mut old_prot = 0u32;
+                let ok = unsafe { VirtualProtect((b * BLOCK) as *const _, BLOCK, PAGE_NOACCESS, &mut old_prot) } != 0;
+                if !ok {
+                    failed = true;
+                    break;
                 }
-                let mut map = lazy_map().write().unwrap_or_else(|e| e.into_inner());
-                for &rb in &alias_blocks {
-                    lazy_bits().set(rb, false);
-                    ACTIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
-                    map.remove(&rb);
-                }
-                REJECTED[4].fetch_add(1, Ordering::Relaxed);
-                return false;
+            }
+        }
+        if failed || !identical {
+            for &rb in &ro_ok {
+                let mut op = 0u32;
+                unsafe { VirtualProtect((rb * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut op) };
+            }
+            let mut map = lazy_map().write().unwrap_or_else(|e| e.into_inner());
+            for &rb in &alias_blocks {
+                lazy_owners().set(rb, 0);
+                ACTIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
+                map.remove(&rb);
+            }
+            if !identical && !failed {
+                backoff_mismatch(&alias_blocks);
+            }
+            REJECTED[if !identical && !failed { 2 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if cooling {
+            for &b in &alias_blocks {
+                cooling_bits().set(b, false);
+                retried_bits().set(b, true);
             }
         }
         for &b in &alias_blocks {
@@ -426,7 +672,7 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
     }
 
     // Release any read-only watch guard on this block first so watch::PROTECTED
-    // and LAZY_BITS remain strictly disjoint.
+    // and LAZY_OWNERS remain strictly disjoint.
     if crate::watch::guards_any(title_addr, BLOCK) {
         crate::watch::release_guard_for_lazy(title_addr, BLOCK);
     }
@@ -436,7 +682,15 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
         return false;
     }
 
-    // Publish entry & bit BEFORE calling VirtualProtect so any concurrent CPU
+    // Speculative lock-free pre-check: avoid LAZY_MAP.write() and 2x TLB
+    // shootdowns when CPU has already diverged from staging.
+    if shadow.page_was_copied(lo) && !shadow.staging_matches(lo, title_addr, BLOCK) {
+        backoff_mismatch(&[block]);
+        REJECTED[2].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+
+    // Publish entry & owner BEFORE calling VirtualProtect so any concurrent CPU
     // thread that faults immediately sees the block as lazy.
     {
         let mut map = lazy_map().write().unwrap_or_else(|e| e.into_inner());
@@ -450,7 +704,7 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
             },
         );
     }
-    lazy_bits().set(block, true);
+    lazy_owners().set(block, shadow.id());
     let active_now = ACTIVE_BLOCKS.fetch_add(1, Ordering::Relaxed) + 1;
     if active_now == 1 {
         tracing::info!(
@@ -460,14 +714,44 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
         );
     }
 
+    // Race-free 2-phase transition: PAGE_READONLY -> staging_matches -> PAGE_NOACCESS.
+    // Catches any CPU write that landed while the GPU flight was in the air.
     let mut old_prot = 0u32;
     // SAFETY: validated committed 64 KiB block inside title memory.
-    let ok = unsafe { VirtualProtect(title_addr as *const _, BLOCK, PAGE_NOACCESS, &mut old_prot) } != 0;
-    if !ok {
-        lazy_bits().set(block, false);
+    let ro_ok = unsafe { VirtualProtect(title_addr as *const _, BLOCK, PAGE_READONLY, &mut old_prot) } != 0;
+    if !ro_ok {
+        lazy_owners().set(block, 0);
         ACTIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
         lazy_map().write().unwrap_or_else(|e| e.into_inner()).remove(&block);
+        REJECTED[4].fetch_add(1, Ordering::Relaxed);
         return false;
+    }
+    if shadow.page_was_copied(lo) && !shadow.staging_matches(lo, title_addr, BLOCK) {
+        let mut rp = 0u32;
+        unsafe { VirtualProtect(title_addr as *const _, BLOCK, PAGE_READWRITE, &mut rp) };
+        lazy_owners().set(block, 0);
+        ACTIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
+        lazy_map().write().unwrap_or_else(|e| e.into_inner()).remove(&block);
+        backoff_mismatch(&[block]);
+        REJECTED[2].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let mut na_prot = 0u32;
+    // SAFETY: validated committed 64 KiB block still held under stripe(block).
+    let ok = unsafe { VirtualProtect(title_addr as *const _, BLOCK, PAGE_NOACCESS, &mut na_prot) } != 0;
+    if !ok {
+        let mut rp = 0u32;
+        unsafe { VirtualProtect(title_addr as *const _, BLOCK, PAGE_READWRITE, &mut rp) };
+        lazy_owners().set(block, 0);
+        ACTIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
+        lazy_map().write().unwrap_or_else(|e| e.into_inner()).remove(&block);
+        REJECTED[4].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+
+    if cooling {
+        cooling_bits().set(block, false);
+        retried_bits().set(block, true);
     }
 
     // Keep watch's O(1) PUBLISHED/clean fast path intact while this block is
@@ -503,7 +787,7 @@ pub(crate) fn try_promote_unchanged(shadow: &Arc<Shadow>, lo: usize, hi: usize) 
         return false;
     }
     let block = title_addr / BLOCK;
-    if is_hot(block) || is_lazy(block) {
+    if is_hot(block) || is_lazy(block) || cooling_bits().get(block) {
         return false;
     }
 
@@ -581,7 +865,13 @@ pub(crate) fn try_promote_unchanged(shadow: &Arc<Shadow>, lo: usize, hi: usize) 
         return false;
     }
 
-    // Publish entry & bit BEFORE PAGE_READONLY so any concurrent CPU writer
+    // Speculative lock-free pre-check before LAZY_MAP.write() & VirtualProtect.
+    if !shadow.staging_matches(lo, title_addr, BLOCK) {
+        hot_bits().set(block, true);
+        return false;
+    }
+
+    // Publish entry & owner BEFORE PAGE_READONLY so any concurrent CPU writer
     // faulting on PAGE_READONLY enters lazy::on_fault and serializes on stripe(block).
     {
         let mut map = lazy_map().write().unwrap_or_else(|e| e.into_inner());
@@ -595,7 +885,7 @@ pub(crate) fn try_promote_unchanged(shadow: &Arc<Shadow>, lo: usize, hi: usize) 
             },
         );
     }
-    lazy_bits().set(block, true);
+    lazy_owners().set(block, shadow.id());
     ACTIVE_BLOCKS.fetch_add(1, Ordering::Relaxed);
 
     // Phase 1: freeze CPU writes via PAGE_READONLY, then verify title RAM is
@@ -605,7 +895,7 @@ pub(crate) fn try_promote_unchanged(shadow: &Arc<Shadow>, lo: usize, hi: usize) 
     // SAFETY: validated committed 64 KiB block inside title memory.
     let ro_ok = unsafe { VirtualProtect(title_addr as *const _, BLOCK, PAGE_READONLY, &mut old_prot) } != 0;
     if !ro_ok {
-        lazy_bits().set(block, false);
+        lazy_owners().set(block, 0);
         ACTIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
         lazy_map().write().unwrap_or_else(|e| e.into_inner()).remove(&block);
         return false;
@@ -617,7 +907,7 @@ pub(crate) fn try_promote_unchanged(shadow: &Arc<Shadow>, lo: usize, hi: usize) 
         let mut restore_prot = 0u32;
         // SAFETY: restoring PAGE_READWRITE on the block we just set PAGE_READONLY.
         unsafe { VirtualProtect(title_addr as *const _, BLOCK, PAGE_READWRITE, &mut restore_prot) };
-        lazy_bits().set(block, false);
+        lazy_owners().set(block, 0);
         ACTIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
         lazy_map().write().unwrap_or_else(|e| e.into_inner()).remove(&block);
         hot_bits().set(block, true);
@@ -631,7 +921,7 @@ pub(crate) fn try_promote_unchanged(shadow: &Arc<Shadow>, lo: usize, hi: usize) 
     if !na_ok {
         let mut restore_prot = 0u32;
         unsafe { VirtualProtect(title_addr as *const _, BLOCK, PAGE_READWRITE, &mut restore_prot) };
-        lazy_bits().set(block, false);
+        lazy_owners().set(block, 0);
         ACTIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
         lazy_map().write().unwrap_or_else(|e| e.into_inner()).remove(&block);
         return false;
@@ -687,7 +977,8 @@ fn materialize_block_with_reason(block: usize, promote_hot: bool, reason: usize)
     let mut bytes = vec![0u8; BLOCK];
     let fetched = crate::host::host()
         .is_some_and(|h| h.fetch_lazy_64k(&entry.shadow.buffer, entry.lo as u64, &mut bytes));
-    if fetched {
+    let needs_title_write = fetched && !entry.shadow.staging_equals(entry.lo, &bytes);
+    if needs_title_write {
         // Keep the shadow's CPU staging copy in sync with the GPU bytes.
         entry.shadow.write_staging(entry.lo, &bytes);
     }
@@ -701,7 +992,7 @@ fn materialize_block_with_reason(block: usize, promote_hot: bool, reason: usize)
     // Prefer writing through the unguarded alias view while title views are still
     // PAGE_NOACCESS (zero race window for concurrent title readers), holding
     // `title_memory_reading_now` so a concurrent unmap cannot invalidate it.
-    let wrote_beside = if fetched
+    let wrote_beside = if needs_title_write
         && let Some(_reading) = crate::watch::title_memory_reading_now()
         && let Some(beside) = crate::inplace::beside(title_addr, BLOCK)
     {
@@ -724,7 +1015,7 @@ fn materialize_block_with_reason(block: usize, promote_hot: bool, reason: usize)
             let addr = b * BLOCK;
             // SAFETY: restoring read/write access on the 64 KiB title block.
             let ok = unsafe { VirtualProtect(addr as *const _, BLOCK, PAGE_READWRITE, &mut old_prot) } != 0;
-            if ok && fetched && !copied {
+            if ok && needs_title_write && !copied {
                 // SAFETY: block was just restored to PAGE_READWRITE; all aliases
                 // share the same physical page so one copy updates them all.
                 unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, BLOCK) };
@@ -734,7 +1025,7 @@ fn materialize_block_with_reason(block: usize, promote_hot: bool, reason: usize)
     }
 
     for &b in &all_blocks {
-        lazy_bits().set(b, false);
+        lazy_owners().set(b, 0);
         ACTIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
         if fetched {
             crate::watch::note_materialized(b * BLOCK, BLOCK);
@@ -758,7 +1049,14 @@ pub(crate) fn on_fault(at: usize) -> bool {
     if !is_lazy(block) {
         return false;
     }
-    materialize_block_with_reason(block, true, 0)
+    // 2-strike policy: 1st fault puts the block in `COOLING_BITS` so one-time
+    // scene-load CPU reads can re-enter VRAM residency after `COOLDOWN_STREAK`
+    // pure-GPU cycles; 2nd fault (already retried) permanently pins `HOT_BITS`.
+    let permanent = retried_bits().get(block);
+    if !permanent {
+        cooling_bits().set(block, true);
+    }
+    materialize_block_with_reason(block, permanent, 0)
 }
 
 /// Maximum single-range span for eagerly setting `HOT_BITS` (`pin_hot`).
@@ -807,9 +1105,10 @@ pub(crate) fn pin_hot(at: usize, len: usize) {
 }
 
 /// Materializes any lazy blocks overlapping `[at, at + len)`. First hit on a
-/// block (e.g. a one-shot scene-load copy) fetches from VRAM without
-/// permanently banning it from lazy residency; a second hit promotes it to
-/// `CPU_HOT`. Safe and O(active) even for huge/saturated lengths.
+/// block (e.g. a one-shot scene-load copy) enters `COOLING_BITS` so it can
+/// re-enter VRAM residency after `COOLDOWN_STREAK` pure-GPU cycles; a hit after
+/// retry (`RETRIED_BITS`) permanently pins it to `CPU_HOT`. Safe and O(active)
+/// even for huge/saturated lengths.
 pub(crate) fn materialize_range(at: usize, len: usize) {
     if len == 0 || ACTIVE_BLOCKS.load(Ordering::Relaxed) == 0 {
         return;
@@ -817,11 +1116,11 @@ pub(crate) fn materialize_range(at: usize, len: usize) {
     let first = at / BLOCK;
     let last = at.saturating_add(len - 1) / BLOCK;
     for block in active_blocks_in(first, last) {
-        let promote = mat_once_bits().get(block);
-        if !promote {
-            mat_once_bits().set(block, true);
+        let permanent = retried_bits().get(block);
+        if !permanent {
+            cooling_bits().set(block, true);
         }
-        materialize_block_with_reason(block, promote, 2);
+        materialize_block_with_reason(block, permanent, 2);
     }
 }
 
@@ -834,21 +1133,10 @@ pub(crate) fn has_foreign_lazy(shadow_id: u64, from: usize, to: usize) -> bool {
     let first = from / BLOCK;
     let last = (to - 1) / BLOCK;
     if last - first <= MAP_SCAN_THRESHOLD {
-        let mut any = false;
+        let owners = lazy_owners();
         for block in first..=last {
-            if is_lazy(block) {
-                any = true;
-                break;
-            }
-        }
-        if !any {
-            return false;
-        }
-        let map = lazy_map().read().unwrap_or_else(|e| e.into_inner());
-        for block in first..=last {
-            if let Some(e) = map.get(&block)
-                && e.shadow_id != shadow_id
-            {
+            let owner = owners.get(block);
+            if owner != 0 && owner != shadow_id {
                 return true;
             }
         }
@@ -860,6 +1148,9 @@ pub(crate) fn has_foreign_lazy(shadow_id: u64, from: usize, to: usize) -> bool {
 
 /// Prepares `[from, to)` for a `Shadow::update` refresh on `shadow_id`:
 /// - Any lazy block owned by a *different* shadow is materialized first.
+///   First overlap enters `COOLING_BITS` so one-shot scene-load windows do not
+///   permanently ban GPU-only buffers from VRAM residency; a repeat overlap
+///   after retry (`RETRIED_BITS`) permanently pins it to `CPU_HOT`.
 /// - Lazy blocks owned by `shadow_id` itself stay GPU-resident (skipped!).
 pub(crate) fn prepare_shadow_refresh(shadow_id: u64, from: usize, to: usize) {
     if from >= to || ACTIVE_BLOCKS.load(Ordering::Relaxed) == 0 {
@@ -869,7 +1160,11 @@ pub(crate) fn prepare_shadow_refresh(shadow_id: u64, from: usize, to: usize) {
     let last = (to - 1) / BLOCK;
     for block in active_blocks_in(first, last) {
         if !is_owned_by(block, shadow_id) {
-            materialize_block(block, true);
+            let permanent = retried_bits().get(block);
+            if !permanent {
+                cooling_bits().set(block, true);
+            }
+            materialize_block_with_reason(block, permanent, 3);
         }
     }
 }
@@ -980,7 +1275,7 @@ pub(crate) fn purge_unmapped(at: usize, len: usize) {
             .remove(&block)
             .is_some();
         if removed {
-            lazy_bits().set(block, false);
+            lazy_owners().set(block, 0);
             ACTIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
             crate::watch::clear_lazy_clean(block);
         }
@@ -1061,6 +1356,21 @@ mod tests {
         for &b in &blocks {
             t.set(b, false);
             assert!(!t.get(b));
+        }
+    }
+
+    #[test]
+    fn owner_table_sets_gets_and_clears_across_sparse_addresses() {
+        let t = OwnerTable::new();
+        let blocks = [0usize, 1, 63, 64, 4095, 4096, 0x1_2345_6789 >> 16, 0x7ff0_0000_0000usize >> 16];
+        for (idx, &b) in blocks.iter().enumerate() {
+            assert_eq!(t.get(b), 0);
+            t.set(b, (idx as u64) + 100);
+            assert_eq!(t.get(b), (idx as u64) + 100);
+        }
+        for &b in &blocks {
+            t.set(b, 0);
+            assert_eq!(t.get(b), 0);
         }
     }
 
