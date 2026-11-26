@@ -485,11 +485,12 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
     // have already been cooled/retried. Blocks that took a 1st-strike fault or
     // staging mismatch (`COOLING_BITS`) must complete `COOLDOWN_STREAK`
     // consecutive pure-GPU writes before retrying.
+    let gpu_only = is_gpu_only_heap(title_addr);
     let cooling = cooling_bits().get(block);
     let retried = retried_bits().get(block);
     let needed_streak = if cooling {
         COOLDOWN_STREAK
-    } else if is_gpu_only_heap(title_addr) && !retried {
+    } else if gpu_only && !retried {
         1
     } else {
         4
@@ -590,9 +591,15 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
                 return false;
             }
         }
-        // Speculative lock-free pre-check: avoid LAZY_MAP.write() and 2x TLB
-        // shootdowns when CPU has already diverged from staging.
-        if shadow.page_was_copied(lo) && !shadow.staging_matches(lo, title_addr, BLOCK) {
+        // Speculative lock-free pre-check: require staging to match title RAM
+        // (and page_was_copied for non-DEFAULT buffers so live CPU pointers in
+        // never-uploaded ring-buffer tails can never be overwritten with zeros).
+        let matches_pre = if gpu_only && !shadow.page_was_copied(lo) {
+            true
+        } else {
+            shadow.page_was_copied(lo) && shadow.staging_matches(lo, title_addr, BLOCK)
+        };
+        if !matches_pre {
             backoff_mismatch(&alias_blocks);
             REJECTED[2].fetch_add(1, Ordering::Relaxed);
             return false;
@@ -630,7 +637,9 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
                 break;
             }
         }
-        let identical = !failed && (!shadow.page_was_copied(lo) || shadow.staging_matches(lo, title_addr, BLOCK));
+        let identical = !failed
+            && ((gpu_only && !shadow.page_was_copied(lo))
+                || (shadow.page_was_copied(lo) && shadow.staging_matches(lo, title_addr, BLOCK)));
         if identical {
             for &b in &alias_blocks {
                 let mut old_prot = 0u32;
@@ -682,9 +691,15 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
         return false;
     }
 
-    // Speculative lock-free pre-check: avoid LAZY_MAP.write() and 2x TLB
-    // shootdowns when CPU has already diverged from staging.
-    if shadow.page_was_copied(lo) && !shadow.staging_matches(lo, title_addr, BLOCK) {
+    // Speculative lock-free pre-check: require staging to match title RAM
+    // (and page_was_copied for non-DEFAULT buffers so live CPU pointers in
+    // never-uploaded ring-buffer tails can never be overwritten with zeros).
+    let matches_pre = if gpu_only && !shadow.page_was_copied(lo) {
+        true
+    } else {
+        shadow.page_was_copied(lo) && shadow.staging_matches(lo, title_addr, BLOCK)
+    };
+    if !matches_pre {
         backoff_mismatch(&[block]);
         REJECTED[2].fetch_add(1, Ordering::Relaxed);
         return false;
@@ -726,7 +741,12 @@ pub(crate) fn try_keep_on_gpu(shadow: &Arc<Shadow>, lo: usize, hi: usize) -> boo
         REJECTED[4].fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    if shadow.page_was_copied(lo) && !shadow.staging_matches(lo, title_addr, BLOCK) {
+    let matches_ro = if gpu_only && !shadow.page_was_copied(lo) {
+        true
+    } else {
+        shadow.page_was_copied(lo) && shadow.staging_matches(lo, title_addr, BLOCK)
+    };
+    if !matches_ro {
         let mut rp = 0u32;
         unsafe { VirtualProtect(title_addr as *const _, BLOCK, PAGE_READWRITE, &mut rp) };
         lazy_owners().set(block, 0);
@@ -975,13 +995,34 @@ fn materialize_block_with_reason(block: usize, promote_hot: bool, reason: usize)
 
     let title_addr = block * BLOCK;
     let mut bytes = vec![0u8; BLOCK];
+    let mut old_staging = vec![0u8; BLOCK];
+    let has_staging = entry.shadow.read_staging(entry.lo, &mut old_staging);
     let fetched = crate::host::host()
         .is_some_and(|h| h.fetch_lazy_64k(&entry.shadow.buffer, entry.lo as u64, &mut bytes));
-    let needs_title_write = fetched && !entry.shadow.staging_equals(entry.lo, &bytes);
+    let needs_title_write = fetched && (!has_staging || old_staging != bytes);
     if needs_title_write {
         // Keep the shadow's CPU staging copy in sync with the GPU bytes.
         entry.shadow.write_staging(entry.lo, &bytes);
     }
+
+    // Merge ONLY the exact 4-byte dwords that GPU shaders actually modified
+    // relative to `old_staging` so untouched CPU data sharing the 64 KiB block
+    // (such as RAGE ring-buffer fence nodes) can never be overwritten.
+    let merge_into = |dst: *mut u8| {
+        if !has_staging {
+            // SAFETY: caller ensures `dst` is a valid writable 64 KiB mapping.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, BLOCK) };
+            return;
+        }
+        let mut i = 0usize;
+        while i + 4 <= BLOCK {
+            if bytes[i..i + 4] != old_staging[i..i + 4] {
+                // SAFETY: `i + 4 <= BLOCK`, 4-byte aligned inside a 64 KiB page.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(i), dst.add(i), 4) };
+            }
+            i += 4;
+        }
+    };
 
     // Clear watch's published/clean bits BEFORE restoring PAGE_READWRITE so no
     // concurrent refresh can mistake any view for clean once writable again.
@@ -996,9 +1037,7 @@ fn materialize_block_with_reason(block: usize, promote_hot: bool, reason: usize)
         && let Some(_reading) = crate::watch::title_memory_reading_now()
         && let Some(beside) = crate::inplace::beside(title_addr, BLOCK)
     {
-        // SAFETY: `beside` is a valid writable alias of the exact 64 KiB pages
-        // kept mapped for the duration of `_reading`.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), beside as *mut u8, BLOCK) };
+        merge_into(beside as *mut u8);
         for &b in &all_blocks {
             let mut old_prot = 0u32;
             // SAFETY: restoring read/write access on the 64 KiB title block.
@@ -1016,9 +1055,8 @@ fn materialize_block_with_reason(block: usize, promote_hot: bool, reason: usize)
             // SAFETY: restoring read/write access on the 64 KiB title block.
             let ok = unsafe { VirtualProtect(addr as *const _, BLOCK, PAGE_READWRITE, &mut old_prot) } != 0;
             if ok && needs_title_write && !copied {
-                // SAFETY: block was just restored to PAGE_READWRITE; all aliases
-                // share the same physical page so one copy updates them all.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, BLOCK) };
+                // All aliases share the same physical page so one merge updates them all.
+                merge_into(addr as *mut u8);
                 copied = true;
             }
         }

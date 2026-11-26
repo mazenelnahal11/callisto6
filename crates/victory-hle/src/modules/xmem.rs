@@ -336,7 +336,7 @@ fn commit_sections_limit() -> usize {
         std::env::var("VICTORY_COMMIT_SECTIONS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4096)
+            .unwrap_or(0)
             .saturating_mul(MIB)
     });
     *LIMIT

@@ -3791,6 +3791,16 @@ impl Shadow {
         self.window
     }
 
+    /// Copies `[lo, lo + out.len())` from the CPU-side staging buffer into `out`.
+    pub(crate) fn read_staging(&self, lo: usize, out: &mut [u8]) -> bool {
+        if self.data.is_null() || lo.saturating_add(out.len()) > self.len as usize {
+            return false;
+        }
+        // SAFETY: `[lo, lo + out.len())` is within `self.len` of the mapped staging buffer.
+        unsafe { std::ptr::copy_nonoverlapping(self.data.add(lo), out.as_mut_ptr(), out.len()) };
+        true
+    }
+
     /// Writes `bytes` into the CPU-side staging buffer at offset `lo` when a
     /// lazy GPU-resident block is materialized on demand.
     pub(crate) fn write_staging(&self, lo: usize, bytes: &[u8]) {
@@ -3799,16 +3809,6 @@ impl Shadow {
         }
         // SAFETY: `[lo, lo + bytes.len())` is within `self.len` of the mapped staging buffer.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(lo), bytes.len()) };
-    }
-
-    /// Returns `true` if the CPU-side staging buffer at `[lo, lo + bytes.len())`
-    /// is bit-identical to `bytes`.
-    pub(crate) fn staging_equals(&self, lo: usize, bytes: &[u8]) -> bool {
-        if self.data.is_null() || lo.saturating_add(bytes.len()) > self.len as usize {
-            return false;
-        }
-        // SAFETY: `[lo, lo + bytes.len())` is inside the live staging buffer.
-        unsafe { std::slice::from_raw_parts(self.data.add(lo), bytes.len()) == bytes }
     }
 
     /// Returns `true` if the 64 KiB page containing offset `lo` has ever been
