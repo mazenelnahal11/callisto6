@@ -25,6 +25,14 @@ impl Slots {
         Slots(bits)
     }
 
+    /// Whether `slot` is currently set (lock-free).
+    #[inline]
+    fn has(&self, slot: u32) -> bool {
+        self.0
+            .get(slot as usize / 64)
+            .is_some_and(|bits| bits.load(std::sync::atomic::Ordering::Acquire) & (1 << (slot % 64)) != 0)
+    }
+
     fn put(&self, slot: u32) {
         if let Some(bits) = self.0.get(slot as usize / 64) {
             bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
@@ -194,6 +202,9 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// Conservative lock-free bitset of slots present in `textures`, letting
+    /// non-texture mirrors skip locking `self.textures` across all 6 threads.
+    textures_bits: Slots,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -1618,6 +1629,7 @@ impl HostHeap {
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::default(),
+            textures_bits: Slots::new(if sampler { 0 } else { count as usize }),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -2631,6 +2643,9 @@ impl HostHeap {
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
+        if !(texture && !read_now) && !self.textures_bits.has(index) {
+            return;
+        }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         if texture && !read_now {
             let due = if lately && !seen {
@@ -2640,8 +2655,10 @@ impl HostHeap {
                 0
             };
             textures.written(index, frame, due, seen);
+            self.textures_bits.put(index);
         } else {
             textures.remove(index);
+            self.textures_bits.remove(index);
         }
     }
 

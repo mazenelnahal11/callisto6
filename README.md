@@ -35,7 +35,15 @@ Every advancement below is built, unit-tested, and live-verified on **Windows 11
 - **8 GB VRAM / 16 GB RAM guardrails:** keeps Peak VRAM around **`5.85 GB / 8.19 GB`** (`1.33 GB` below budget) and shortens per-frame pipeline wait budgets (`25 ms` world / `250 ms` screen) so entering new rooms compiles shaders asynchronously without freezing.
 - **Fast NVIDIA Wave32 DXIL lowering & pooled L0/VRAM heaps:** concise float ops and 128-bit wide loads auto-enabled on Wave32 / `<= 9 GiB` GPUs.
 
-### 5. Surgical Dead-RT Elision, Non-RT Ambient GI Floor, Uncapped FPS & Mouse Capture
+### 5. Pre-HUD D3D12 GPU Optical-Flow Multi-Frame Generation + FidelityFX CAS (`v0.3-framegen-cas`)
+- **Files:** `crates/victory-gpu/src/framegen.rs`, `compose.rs`, `host.rs`, `dxgi.rs`, `descriptor.rs`, `descriptor/host.rs` (`VICTORY_FRAMEGEN=2|3|4`, `VICTORY_CAS=0.55`, `VICTORY_DISPLAY_MODE=1920x1080`)
+- **Pure D3D12 HLSL SM 5.1 Multi-Frame Generation (`2× / 3× / 4×`):** runs a 3-level coarse-to-fine hierarchical block-matching optical flow pyramid (`cs_luma_0`, `cs_downsample`, `cs_flow_level` with parabolic subpixel refinement) + edge-aware 5×5 bilateral flow smoothing (`cs_flow_smooth`) + bidirectional motion-compensated warping with photometric disocclusion & scene-cut rejection (`ps_fg`). Zero external or proprietary DLLs required.
+- **Pre-HUD interpolation (zero HUD ghosting):** runs optical flow strictly on **Plane 0 (3D world)** while compositing **Plane 1 (native 1080p UI/HUD/minimap/text)** razor-sharp and completely unwarped on top.
+- **Zero-stall async pacing (`victory-framegen` thread):** triple-buffered `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` swapchain with immediate preemption when a new real frame arrives so the game thread never blocks on frame pacing.
+- **Native 1080p output + AMD FidelityFX CAS:** reports `1920×1080` on Series S (instead of 4K), sizes the swapchain to `max(Plane 0, Plane 1)` so HUD stays native 1080p, and applies 5-tap FidelityFX CAS sharpening to upscaled DRS 3D planes.
+- **CPU descriptor sync optimization:** batches `sync_heaps` reads into 256 KiB chunks (4× fewer kernel syscalls) and uses a lock-free `textures_bits` fast-path to skip global `textures` mutex contention on non-texture mirrors.
+
+### 6. Surgical Dead-RT Elision, Non-RT Ambient GI Floor, Uncapped FPS & Mouse Capture
 - **Files:** `crates/victory-gpu/src/pipeline/make.rs`, `ambient.rs`, `frame.rs`, `queue/behind.rs`, `crates/victory-hle/src/modules/gameinput.rs`, `Play-Callisto6.cmd`
 - **`VICTORY_SKIP_DEAD_RT=1` + `VICTORY_AMBIENT_FLOOR=0.08`:** skips the 6 empty-BVH GI/reflection compute shaders in Non-RT mode while preserving shadow passes and preventing pitch-black indoor rooms.
 - **3D-aware uncapped frame pacing (`VICTORY_FPS_CAP=0`):** removes the console 30 FPS `SetFrameIntervalX` lock once 3D rendering begins while keeping boot/loading safely paced and post-load pause menus capped at 60 FPS.

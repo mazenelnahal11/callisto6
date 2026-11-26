@@ -38,7 +38,7 @@ const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
-    queue: ID3D12CommandQueue,
+    pub(crate) queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
@@ -8890,13 +8890,14 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    allow_tearing: bool,
     copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -8905,6 +8906,7 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
+    framegen: Option<crate::framegen::FrameGen>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
 }
@@ -9064,8 +9066,20 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
+        let (fg_displayed, fg_generated) = crate::framegen::take_meter_counts();
+        let fg_disp_fps = if fg_generated > 0 {
+            fg_displayed as f64 / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            if fg_generated > 0 {
+                tracing::info!(
+                    "framegen (VICTORY_FRAMEGEN={}x): {fps:.1} real fps -> {fg_disp_fps:.1} displayed fps ({fg_generated} generated)",
+                    crate::framegen::multiplier()
+                );
+            }
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -9213,7 +9227,14 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = if fg_generated > 0 {
+            format!(
+                " | Callisto6 {fps:.0}->{fg_disp_fps:.0} fps (FG {}x) {ms:.1} ms/frame {draws:.0} draws/frame",
+                crate::framegen::multiplier()
+            )
+        } else {
+            format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
+        };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -9280,7 +9301,17 @@ impl Host {
             };
             format
         };
-        let (width, height) = (desc.Width as u32, desc.Height);
+        // Size the swapchain to the larger of Plane 0 (3D world) and Plane 1
+        // (overlay HUD) so 1080p UI/HUD stays razor-sharp native resolution
+        // while DRS 3D planes (e.g. 960x540) upscale with FidelityFX CAS.
+        let (width, height) = match overlay {
+            Some((over, _)) => {
+                // SAFETY: live overlay resource.
+                let over_desc = unsafe { over.GetDesc() };
+                ((desc.Width as u32).max(over_desc.Width as u32), desc.Height.max(over_desc.Height))
+            }
+            None => (desc.Width as u32, desc.Height),
+        };
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -9304,17 +9335,27 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            // Cancel any pending paced FG frames before resizing back buffers.
+            crate::framegen::cancel_pending();
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            let swap_flags = if p.allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, swap_flags)
             };
             match resized {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
+                        p.framegen = None;
+                    } else if let Some(fg) = p.framegen.as_mut() {
+                        fg.reset_history();
                     }
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
@@ -9343,6 +9384,84 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+
+        // Pre-HUD D3D12 GPU Optical-Flow Multi-Frame Generation path:
+        // Active only in 3D gameplay (bypassed cleanly for boot/menus/captures).
+        let fg_base_fmt = crate::compose::view(&desc);
+        let fg_active = crate::framegen::enabled()
+            && crate::frame::in_3d_gameplay()
+            && !read_now
+            && fg_base_fmt.is_some();
+        if fg_active {
+            let need_new = p.framegen.as_ref().is_none_or(|fg| fg.out_format() != format);
+            if need_new {
+                match crate::framegen::FrameGen::new(self, format) {
+                    Ok(fg) => p.framegen = Some(fg),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "framegen init failed; falling back to direct present");
+                        p.framegen = None;
+                    }
+                }
+            }
+            if let (Some(fg), Some(base_fmt)) = (p.framegen.as_mut(), fg_base_fmt) {
+                let slot = if late_free_present() {
+                    let finished = FINISHED.load(Ordering::Acquire);
+                    p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                        let list = self.new_list().ok()?;
+                        list.close();
+                        p.ahead.push((list, 0));
+                        Some(p.ahead.len() - 1)
+                    })
+                } else {
+                    None
+                };
+                let copy = match slot {
+                    Some(i) => &p.ahead[i].0,
+                    None => &p.copy,
+                };
+                copy.reset();
+                copy.keep(texture);
+                let over_arg = planes.as_ref().map(|&(over, ostate, _, ofmt)| {
+                    copy.keep(over);
+                    (over, ostate, ofmt)
+                });
+                match fg.record_ingest(self, &copy.list, texture, state, base_fmt, over_arg) {
+                    Ok((has_flow, dt_ms)) => {
+                        copy.close();
+                        match slot {
+                            Some(i) => {
+                                let flown = self.execute_own(copy);
+                                p.ahead[i].1 = flown;
+                            }
+                            None => self.execute(&[copy]),
+                        }
+                        let ready = fg.signal_ingest(self);
+                        crate::framegen::enqueue_paced(
+                            ready,
+                            has_flow,
+                            dt_ms,
+                            crate::framegen::multiplier(),
+                        );
+                        let draws_now = crate::draw::drawn();
+                        crate::frame::note_frame_draws(draws_now.saturating_sub(p.meter.last_frame_drawn));
+                        p.meter.last_frame_drawn = draws_now;
+                        p.meter.frame(p.hwnd);
+                        return Some(false);
+                    }
+                    Err(e) => {
+                        copy.close();
+                        tracing::warn!(error = %e, "framegen ingest failed; falling back to direct present");
+                        fg.reset_history();
+                    }
+                }
+            }
+        } else {
+            crate::framegen::cancel_pending();
+            if let Some(fg) = p.framegen.as_mut() {
+                fg.reset_history();
+            }
+        }
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -9352,7 +9471,6 @@ impl Host {
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -9520,7 +9638,13 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let present_flags = if p.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let _ = p.swap_chain.Present(0, present_flags);
+            crate::framegen::note_displayed(false);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9533,6 +9657,48 @@ impl Host {
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
+        }
+    }
+
+    /// Called by the dedicated `victory-framegen` pacer thread to draw and
+    /// present one interpolated (or final real) frame at `phase` in `(0, 1]`.
+    pub(crate) fn present_framegen_step(&self, phase: f32, use_flow: bool) {
+        let mut guard = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = guard.as_mut() else { return };
+        let (width, height, allow_tearing) = (p.width, p.height, p.allow_tearing);
+        let Some(fg) = p.framegen.as_mut() else { return };
+        let Some(slot) = fg.take_list(self) else { return };
+        // SAFETY: live swapchain and recycled FG command list.
+        unsafe {
+            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                return;
+            };
+            let copy = fg.list_at(slot);
+            copy.reset();
+            let list = &copy.list;
+            list.ResourceBarrier(&[transition(
+                &back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            fg.record_compose(self, list, &back, (width, height), phase, use_flow);
+            list.ResourceBarrier(&[transition(
+                &back,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+            )]);
+            copy.close();
+            if let Ok(cl) = list.cast::<ID3D12CommandList>() {
+                self.queue.ExecuteCommandLists(&[Some(cl)]);
+            }
+            fg.signal_slot(self, slot);
+            let flags = if allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let _ = p.swap_chain.Present(0, flags);
         }
     }
 
@@ -9550,6 +9716,18 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let tearing_wanted = std::env::var_os("VICTORY_ALLOW_TEARING").is_none_or(|v| v != "0");
+            let allow_tearing = tearing_wanted
+                && factory.cast::<IDXGIFactory5>().ok().is_some_and(|f5| {
+                    let mut supported: u32 = 0;
+                    f5.CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        (&mut supported as *mut u32).cast(),
+                        size_of::<u32>() as u32,
+                    )
+                    .is_ok()
+                        && supported != 0
+                });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -9561,6 +9739,11 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
             let swap_chain = factory
@@ -9568,18 +9751,27 @@ impl Host {
                 .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(
+                width,
+                height,
+                format = format.0,
+                allow_tearing,
+                buffers = BUFFERS,
+                "presenting to a window"
+            );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
                 width,
                 height,
                 format,
+                allow_tearing,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                framegen: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })

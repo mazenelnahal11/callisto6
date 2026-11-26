@@ -119,6 +119,9 @@ if /i "%LAUNCH_MODE%"=="rt" (
     if not defined VICTORY_SEND_CHANGED_CLEAN set "VICTORY_SEND_CHANGED_CLEAN=1"
     if not defined VICTORY_NO_GPU_WATCHDOG set "VICTORY_NO_GPU_WATCHDOG=1"
     if not defined VICTORY_COMMIT_SECTIONS_MB set "VICTORY_COMMIT_SECTIONS_MB=0"
+    if not defined VICTORY_FRAMEGEN set "VICTORY_FRAMEGEN=3"
+    if not defined VICTORY_CAS set "VICTORY_CAS=0.55"
+    if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1920x1080"
     if not defined VICTORY_INPLACE set "VICTORY_INPLACE=0"
 ) else if /i "%LAUNCH_MODE%"=="safe" (
     set "MODE_LABEL=Safe Mode (Non-RT, Conservative)"
@@ -134,6 +137,7 @@ if /i "%LAUNCH_MODE%"=="rt" (
     set "VICTORY_SUBPAGE_GUARDS=0"
     set "VICTORY_SEND_CHANGED_CLEAN=0"
     set "VICTORY_COMMIT_SECTIONS_MB=0"
+    set "VICTORY_FRAMEGEN=0"
     if not defined VICTORY_NO_GPU_WATCHDOG set "VICTORY_NO_GPU_WATCHDOG=1"
     set "VICTORY_INPLACE=0"
     set "VICTORY_THIN=0"
@@ -157,6 +161,9 @@ if /i "%LAUNCH_MODE%"=="rt" (
     if not defined VICTORY_SEND_CHANGED_CLEAN set "VICTORY_SEND_CHANGED_CLEAN=1"
     if not defined VICTORY_NO_GPU_WATCHDOG set "VICTORY_NO_GPU_WATCHDOG=1"
     if not defined VICTORY_COMMIT_SECTIONS_MB set "VICTORY_COMMIT_SECTIONS_MB=0"
+    if not defined VICTORY_FRAMEGEN set "VICTORY_FRAMEGEN=3"
+    if not defined VICTORY_CAS set "VICTORY_CAS=0.55"
+    if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1920x1080"
     if not defined VICTORY_INPLACE set "VICTORY_INPLACE=0"
 )
 

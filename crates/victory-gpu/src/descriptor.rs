@@ -342,12 +342,16 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let taken = written.take(start as usize, end as usize);
         spent[0] += since(began);
+        // Batch contiguous changed ranges into up to 256 KiB chunks (4x fewer
+        // ReadProcessMemory kernel syscalls and watch::guarded() lock grabs).
+        const SYNC_CHUNK: usize = 4 * crate::watch::PAGE;
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
+            let mut at = range_from;
+            while at < range_end {
+                let next = ((at & !(crate::watch::PAGE - 1)) + SYNC_CHUNK).min(range_end);
+                parts.push((at, next));
+                at = next;
             }
         }
         // A few pages a thread at a time: read, compared with what was last

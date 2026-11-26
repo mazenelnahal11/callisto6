@@ -11,7 +11,12 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Params : register(b0) {
+    float2 invScene;
+    float casStrength;
+    float _pad;
+};
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -23,13 +28,39 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+// AMD FidelityFX CAS (Contrast-Adaptive Sharpening) 5-tap filter for crisp
+// upscaling of Series S DRS 3D planes (e.g. 960x540) to 1080p output.
+float3 sample_cas(float2 uv) {
+    float3 c = scene.SampleLevel(smooth_, uv, 0).rgb;
+    if (casStrength <= 0.001) return c;
+    float3 n = scene.SampleLevel(smooth_, uv + float2(0, -invScene.y), 0).rgb;
+    float3 s = scene.SampleLevel(smooth_, uv + float2(0,  invScene.y), 0).rgb;
+    float3 w = scene.SampleLevel(smooth_, uv + float2(-invScene.x, 0), 0).rgb;
+    float3 e = scene.SampleLevel(smooth_, uv + float2( invScene.x, 0), 0).rgb;
+    float3 mn = min(c, min(min(n, s), min(w, e)));
+    float3 mx = max(c, max(max(n, s), max(w, e)));
+    float3 amp = saturate(min(mn, 1.0 - mx) * rcp(max(mx, 1e-4)));
+    amp = sqrt(amp);
+    float3 wt = -amp * (0.125 + 0.075 * casStrength);
+    float3 rcpW = rcp(1.0 + 4.0 * wt);
+    return saturate((c + (n + s + w + e) * wt) * rcpW);
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
-    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float3 s = sample_cas(v.uv);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return float4(saturate(o.rgb + s * (1 - saturate(o.a))), 1);
 }
 "#;
+
+pub(crate) fn cas_strength() -> f32 {
+    static STR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *STR.get_or_init(|| match std::env::var("VICTORY_CAS").ok().as_deref() {
+        Some("0") => 0.0,
+        Some(v) => v.trim().parse::<f32>().ok().unwrap_or(0.55).clamp(0.0, 1.0),
+        None => 0.55,
+    })
+}
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
@@ -163,12 +194,24 @@ impl Composer {
                 host.device
                     .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
             }
+            let scene_desc = planes[0].0.GetDesc();
+            let params: [f32; 4] = [
+                1.0 / (scene_desc.Width.max(1) as f32),
+                1.0 / (scene_desc.Height.max(1) as f32),
+                if width > scene_desc.Width as u32 || height > scene_desc.Height {
+                    cas_strength()
+                } else {
+                    0.0
+                },
+                0.0,
+            ];
             let rtv = host.rtv(Some(back), None);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
-            list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.SetGraphicsRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );

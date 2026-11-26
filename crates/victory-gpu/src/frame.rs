@@ -49,6 +49,12 @@ pub(crate) fn note_frame_draws(draws: u64) {
     }
 }
 
+/// True when the title is actively rendering 3D gameplay (not boot, video,
+/// loading, or pause menus).
+pub(crate) fn in_3d_gameplay() -> bool {
+    IN_3D.load(Ordering::Relaxed) && LAST_DRAWS.load(Ordering::Relaxed) >= 100
+}
+
 /// Target FPS cap override for 3D gameplay:
 /// - `VICTORY_FPS_CAP=0` (or `VICTORY_UNCAP_FPS=1`, default in non-test builds):
 ///   `Some(0)` — completely uncapped in 3D gameplay (menus/pause capped at 60 FPS;
