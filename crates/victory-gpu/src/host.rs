@@ -149,15 +149,36 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    vram_keep_with_shared(budget, used, 0)
+}
+
+/// Like [`vram_keep`], also accounting for 8 GB-class cards (`<= 9 GiB` local
+/// budget) and WDDM `NON_LOCAL` (`shared`) PCIe demotion pressure.
+pub(crate) fn vram_keep_with_shared(budget: u64, used: u64, shared: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 1_500;
+    const SMALL_VRAM_BUDGET: u64 = 9 << 30;
+    const GIB: u64 = 1 << 30;
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    if budget >= GIB && budget <= SMALL_VRAM_BUDGET {
+        // On 8 GB cards, WDDM silently demotes VRAM allocations to PCIe system
+        // RAM when local VRAM nears budget. Only treat `shared` (`NON_LOCAL`) as
+        // PCIe spill once it exceeds 3.5 GiB (above normal L0 upload/shared pools).
+        let pcie_spill = shared > (3584 << 20);
+        if used >= share(92) || (pcie_spill && used >= share(86)) {
+            (1_200, used.saturating_sub(share(80)).max(64 << 20))
+        } else if used >= share(86) {
+            (3_000, used.saturating_sub(share(80)).max(64 << 20))
+        } else {
+            (KEPT_MS, u64::MAX)
+        }
+    } else if used < share(88) {
         (KEPT_MS, u64::MAX)
     } else if used < share(95) {
         (IDLE_MS, used - share(85))
@@ -497,7 +518,13 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
+        let default = if crate::residency::small_host_ram() {
+            8
+        } else if crate::residency::limited_host_ram() {
+            16
+        } else {
+            64
+        };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
@@ -739,6 +766,12 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+/// Highest fence value signalled on the main `DIRECT` queue (`Host::fence`).
+static LAST_DIRECT_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Lightweight per-frame microsecond breakdown of `Host::submit` (always-on,
+/// ~2 us/frame): [0] card_steps+waits, [1] ask_once+stale, [2] refreshes+steps+fills,
+/// [3] snapshots, [4] card_before, [5] heaps+make_waiting, [6] execute+bookkeeping.
+static SUBMIT_PROF: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
@@ -937,8 +970,15 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
+            // Also enable concise DXIL float lowering (FMax/FMin/clamp/Frc/FMul) on
+            // Wave32 (NVIDIA) GPUs unless `VICTORY_FAST_FLOAT=0`, avoiding 8-19
+            // instruction IEEE -0/NaN expansion per float op across all shaders.
             let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            let nvidia_fast = !amd
+                && o1.WaveLaneCountMax == 32
+                && std::env::var_os("VICTORY_FAST_FLOAT").is_none_or(|v| v != "0");
+            victory_shader::emit::set_host_rdna(rdna || nvidia_fast);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -3380,6 +3420,19 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     blamed(why, us);
 }
 
+struct LazyFetcher {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    event: HANDLE,
+    readback: ID3D12Resource,
+    mapped: usize,
+    sent: u64,
+}
+// SAFETY: accessed exclusively under `FETCHER` mutex.
+unsafe impl Send for LazyFetcher {}
+
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
@@ -4420,20 +4473,22 @@ impl Host {
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             for (from, to) in spans {
-                let Some(span) = shadow.card_span(from, to) else {
-                    continue;
-                };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
-                plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (from, to),
-                    span,
-                    at,
-                    compared,
-                    picked: false,
-                });
-                if compared {
-                    at += span.pieces;
+                for (sub_from, sub_to) in crate::lazy::non_lazy_subspans(shadow.id(), from, to) {
+                    let Some(span) = shadow.card_span(sub_from, sub_to) else {
+                        continue;
+                    };
+                    let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                    plan.ranges.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (sub_from, sub_to),
+                        span,
+                        at,
+                        compared,
+                        picked: false,
+                    });
+                    if compared {
+                        at += span.pieces;
+                    }
                 }
             }
         }
@@ -4542,6 +4597,142 @@ impl Host {
         }
     }
 
+    /// Pre-initializes the dedicated `COPY`-queue 64 KiB readback fetcher on a
+    /// normal thread (before any block is marked `PAGE_NOACCESS`), so the VEH
+    /// demand-fault path never creates D3D12 objects or contends with the main
+    /// `DIRECT` queue.
+    pub(crate) fn ensure_lazy_fetcher(&self) -> bool {
+        self.with_lazy_fetcher(|_| true).unwrap_or(false)
+    }
+
+    /// Highest fence value signalled on the main `DIRECT` queue (`self.fence`).
+    /// Used by `fetch_lazy_64k` so the `COPY` queue waits on the GPU for all
+    /// in-flight `DIRECT` shader writes before reading back a demand-faulted
+    /// lazy 64 KiB block.
+    #[inline]
+    fn note_direct_fence(value: u64) {
+        LAST_DIRECT_FENCE.fetch_max(value, Ordering::Release);
+    }
+
+    /// Fetches one exact 64 KiB block from a card-resident buffer on demand
+    /// when a title CPU thread faults on a `PAGE_NOACCESS` lazy GPU block.
+    /// Runs on a dedicated `D3D12_COMMAND_LIST_TYPE_COPY` queue so it completes
+    /// in ~30-50 us via DMA without draining the graphics queue, ordered behind
+    /// the latest `DIRECT` submission via a GPU-side fence wait.
+    pub(crate) fn fetch_lazy_64k(&self, src: &ID3D12Resource, offset: u64, out: &mut [u8]) -> bool {
+        if out.len() != crate::lazy::BLOCK {
+            return false;
+        }
+        self.with_lazy_fetcher(|fetcher| {
+            fetcher.sent += 1;
+            let direct_fence = LAST_DIRECT_FENCE.load(Ordering::Acquire);
+            let ran = unsafe {
+                (|| -> windows::core::Result<()> {
+                    fetcher.allocator.Reset()?;
+                    fetcher.list.Reset(&fetcher.allocator, None)?;
+                    fetcher.list.CopyBufferRegion(
+                        &fetcher.readback,
+                        0,
+                        src,
+                        offset,
+                        crate::lazy::BLOCK as u64,
+                    );
+                    fetcher.list.Close()?;
+                    let lists = [Some(fetcher.list.cast::<ID3D12CommandList>()?)];
+                    if direct_fence > 0 {
+                        fetcher.queue.Wait(&self.fence, direct_fence)?;
+                    }
+                    fetcher.queue.ExecuteCommandLists(&lists);
+                    fetcher.queue.Signal(&fetcher.fence, fetcher.sent)?;
+                    fetcher.fence.SetEventOnCompletion(fetcher.sent, fetcher.event)?;
+                    WaitForSingleObject(fetcher.event, INFINITE);
+                    std::ptr::copy_nonoverlapping(
+                        fetcher.mapped as *const u8,
+                        out.as_mut_ptr(),
+                        crate::lazy::BLOCK,
+                    );
+                    Ok(())
+                })()
+            };
+            if let Err(e) = ran {
+                tracing::warn!(error = %e, offset, "lazy GPU 64 KiB demand fetch failed");
+                return false;
+            }
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    fn with_lazy_fetcher<R>(&self, f: impl FnOnce(&mut LazyFetcher) -> R) -> Option<R> {
+        static FETCHER: Mutex<Option<LazyFetcher>> = Mutex::new(None);
+        let mut guard = FETCHER.lock().unwrap_or_else(|e| e.into_inner());
+        let fetcher = match guard.as_mut() {
+            Some(existing) => existing,
+            None => {
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_READBACK,
+                    ..Default::default()
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: crate::lazy::BLOCK as u64,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let created = unsafe {
+                    (|| -> windows::core::Result<LazyFetcher> {
+                        let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                            Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                            ..Default::default()
+                        })?;
+                        let allocator: ID3D12CommandAllocator =
+                            self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                        let list: ID3D12GraphicsCommandList =
+                            self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                        list.Close()?;
+                        let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                        let event = CreateEventW(None, false, false, None)?;
+                        let mut readback: Option<ID3D12Resource> = None;
+                        self.device.CreateCommittedResource(
+                            &heap,
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut readback,
+                        )?;
+                        let readback = readback.ok_or_else(windows::core::Error::empty)?;
+                        let mut ptr = std::ptr::null_mut();
+                        readback.Map(0, None, Some(&mut ptr))?;
+                        Ok(LazyFetcher {
+                            queue,
+                            allocator,
+                            list,
+                            fence,
+                            event,
+                            readback,
+                            mapped: ptr as usize,
+                            sent: 0,
+                        })
+                    })()
+                };
+                match created {
+                    Ok(created) => guard.insert(created),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "lazy GPU COPY-queue fetcher creation failed");
+                        return None;
+                    }
+                }
+            }
+        };
+        Some(f(fetcher))
+    }
+
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
         // SAFETY: plain object creation.
@@ -4638,10 +4829,20 @@ impl Host {
                     }
                     for p in 0..r.span.pieces {
                         if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
+                            if r.compared {
+                                let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                                if lo < hi {
+                                    crate::lazy::try_promote_unchanged(&r.shadow, lo, hi);
+                                }
+                            }
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
+                            if crate::lazy::try_keep_on_gpu(&r.shadow, lo, hi) {
+                                seen.insert((copy, lo, hi));
+                                continue;
+                            }
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
                                 land::count(land::stat::HAD, 1);
@@ -5015,10 +5216,17 @@ impl Host {
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
+                    let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                    if lo < hi {
+                        crate::lazy::try_promote_unchanged(&r.shadow, lo, hi);
+                    }
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
+                    if crate::lazy::try_keep_on_gpu(&r.shadow, lo, hi) {
+                        continue;
+                    }
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
                 }
@@ -5050,6 +5258,7 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    Self::note_direct_fence(*submitted);
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -5487,6 +5696,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stage.next("submit: steps given to the card");
+        let prof_t0 = std::time::Instant::now();
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -5554,6 +5764,7 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        SUBMIT_PROF[0].fetch_add((started - prof_t0).as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         ahead.part(14);
         #[cfg(feature = "diagnostics")]
@@ -5617,6 +5828,8 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(1);
+        let prof_t1 = std::time::Instant::now();
+        SUBMIT_PROF[1].fetch_add((prof_t1 - started).as_micros() as u64, Ordering::Relaxed);
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
@@ -5638,6 +5851,8 @@ impl Host {
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
+        let prof_t2 = std::time::Instant::now();
+        SUBMIT_PROF[2].fetch_add((prof_t2 - prof_t1).as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
@@ -5651,6 +5866,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        let prof_t3 = std::time::Instant::now();
+        SUBMIT_PROF[3].fetch_add((prof_t3 - prof_t2).as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(3);
         stage.next("submit: copies in the card's memory");
@@ -5679,6 +5896,8 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        let prof_t4 = std::time::Instant::now();
+        SUBMIT_PROF[4].fetch_add((prof_t4 - prof_t3).as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -5689,6 +5908,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
+        SUBMIT_PROF[5].fetch_add((prepared - prof_t4).as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
@@ -5719,6 +5939,9 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            if signalled.is_ok() {
+                Self::note_direct_fence(*submitted);
+            }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -5736,6 +5959,7 @@ impl Host {
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            SUBMIT_PROF[6].fetch_add(prepared.elapsed().as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -5774,7 +5998,10 @@ impl Host {
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                    .and_then(|()| {
+                        Self::note_direct_fence(*submitted);
+                        self.fence.SetEventOnCompletion(*submitted, self.event)
+                    });
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
@@ -8257,6 +8484,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if len == 0 {
         return;
     }
+    crate::lazy::materialize_range(src as usize, len);
+    if title_dst {
+        crate::lazy::pin_hot(dst as usize, len);
+    }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is
@@ -8375,6 +8606,7 @@ fn zero(to: *mut u8, n: usize) {
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    crate::lazy::materialize_range(src as usize, dst.len());
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
@@ -8642,6 +8874,7 @@ const BUFFERS: u32 = 2;
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    allow_tearing: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -8741,6 +8974,17 @@ impl Meter {
         crate::shadow::back_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
+        {
+            let p: [f64; 7] = std::array::from_fn(|i| SUBMIT_PROF[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+            let sum: f64 = p.iter().sum();
+            if sum >= 1.0 {
+                tracing::info!(
+                    "submit breakdown per frame ({sum:.1} ms total): steps+wait {:.1} ms, ask_watch {:.1} ms, \
+                     refreshes+fills {:.1} ms, snapshots {:.1} ms, card_before {:.1} ms, heaps_wait {:.1} ms, execute {:.1} ms",
+                    p[0], p[1], p[2], p[3], p[4], p[5], p[6]
+                );
+            }
+        }
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
@@ -8886,6 +9130,7 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            crate::lazy::log(frames);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -9083,10 +9328,7 @@ impl Host {
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
-            #[cfg(feature = "diagnostics")]
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-            #[cfg(not(feature = "diagnostics"))]
-            let read_now = false;
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -9176,7 +9418,6 @@ impl Host {
                 list.ResourceBarrier(&pre);
                 list.CopyResource(&back, texture);
             }
-            #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if composed {
@@ -9249,14 +9490,18 @@ impl Host {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
-            #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let present_flags = if p.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let _ = p.swap_chain.Present(0, present_flags);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9283,6 +9528,16 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let allow_tearing = factory.cast::<IDXGIFactory5>().is_ok_and(|f5| {
+                let mut supported = 0u32;
+                f5.CheckFeatureSupport(
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&raw mut supported).cast(),
+                    size_of::<u32>() as u32,
+                )
+                .is_ok()
+                    && supported != 0
+            });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -9294,6 +9549,11 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
             let swap_chain = factory
@@ -9301,10 +9561,11 @@ impl Host {
                 .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, allow_tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                allow_tearing,
                 width,
                 height,
                 format,
@@ -9457,6 +9718,9 @@ impl Host {
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        if let Some(placed) = crate::pool::shared_buffer(&self.device, size) {
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -9544,6 +9808,9 @@ impl Host {
         }
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        if let Some(pooled) = crate::pool::bar_buffer(&self.device, size, written) {
+            return Some(pooled);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
             ..Default::default()
@@ -9600,6 +9867,9 @@ impl Host {
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        if let Some(placed) = crate::pool::uav_buffer(&self.device, size) {
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()

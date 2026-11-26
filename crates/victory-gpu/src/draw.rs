@@ -2626,14 +2626,29 @@ impl State {
         // The rest waits for the next frames, as it does past the bytes.
         static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
+            // Keep per-frame texture staging short on 16 GB hosts so entering a
+            // new room spreads texture uploads smoothly across frames instead of
+            // stalling 250-750 ms in a single frame.
+            let default_ms = if crate::residency::small_host_ram() { 40 } else { 250 };
+            std::env::var("VICTORY_TEXTURE_STAGE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(default_ms)
         }));
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // surfaces at 192 MB a frame) gets extra bytes and time until it drains;
+        // `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (per_frame, span) = if catchup && on_time >= 1024 {
+            if crate::residency::small_host_ram() {
+                (per_frame * 2, span * 2)
+            } else {
+                (per_frame * 3, span * 3)
+            }
+        } else {
+            (per_frame, span)
+        };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -4867,6 +4882,7 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     const MIB: u64 = 1 << 20;
     match vram_budget {
         Some(budget) if budget <= 6 * GIB => 96 * MIB,
+        Some(budget) if budget <= 9 * GIB => 128 * MIB,
         Some(budget) if budget >= 20 * GIB => 384 * MIB,
         Some(budget) if budget > 12 * GIB => 256 * MIB,
         _ => 192 * MIB,
@@ -4884,7 +4900,7 @@ mod tests {
         assert_eq!(staging_budget_per_frame(None), 192 * MIB);
         assert_eq!(staging_budget_per_frame(Some(4 * GIB)), 96 * MIB);
         assert_eq!(staging_budget_per_frame(Some(6 * GIB)), 96 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(8 * GIB)), 192 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(8 * GIB)), 128 * MIB);
         assert_eq!(staging_budget_per_frame(Some(12 * GIB)), 192 * MIB);
         assert_eq!(staging_budget_per_frame(Some(13 * GIB)), 256 * MIB);
         assert_eq!(staging_budget_per_frame(Some(14 * GIB)), 256 * MIB);

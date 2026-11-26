@@ -1,128 +1,106 @@
-# VIctory on an RX 7900 XTX
+# Callisto6
 
-## Run the codec_d Windows build
+**NVIDIA 8 GB VRAM / 16 GB RAM optimization fork of VIctory** — bringing console-emulator-style Lazy GPU-Resident VRAM management, Zero-Compare hash elision, uncapped frame pacing, Non-RT ambient lighting, and native mouse capture to discrete 8 GB NVIDIA GPUs.
 
-Download and extract the Windows x64 ZIP from the [private releases](https://github.com/codec-d/cool_fox/releases/latest). Open PowerShell in the extracted folder and point the launcher at your own complete Xbox dump.
+> **Disclaimer:** **This repository contains no game files, proprietary binaries, or assets.** You must supply your own complete Xbox dump at runtime via `VICTORY_GAME_DIR`. This project is not affiliated with or endorsed by any game developer or publisher.
 
+---
+
+## Core Advancements in Callisto6
+
+Every advancement below is built, unit-tested, and live-verified on **Windows 11 · Intel 20-thread CPU · 16 GB RAM · NVIDIA GeForce RTX 4060 Laptop (8 GB VRAM)**:
+
+### 1. Lazy GPU-Resident Buffer Engine + Zero-Compare VRAM Residency (`feat-lazy-gpu-vram-engine`)
+- **Files:** `crates/victory-gpu/src/lazy.rs`, `host.rs`, `shadow.rs`, `watch.rs` (`VICTORY_LAZY_GPU=1`, `VICTORY_LAZY_ZERO_COMPARE=1`)
+- Keeps cold shader-written **and** cold unchanged 64 KiB blocks inside large card-resident heaps purely in VRAM (`PAGE_NOACCESS` on CPU) using a race-free 2-phase `PAGE_READONLY -> staging_matches -> PAGE_NOACCESS` promotion protocol after a 15-frame 3D warmup.
+- **Demand-fault GPU-ordered DMA readback:** on the first CPU read/write to any lazy block, our VEH handler fetches the exact 64 KiB over a dedicated `D3D12_COMMAND_LIST_TYPE_COPY` queue synchronized against `LAST_DIRECT_FENCE` (`~30–50 µs`), syncs staging + title RAM, restores `PAGE_READWRITE`, and promotes CPU-read blocks to `CPU_HOT` (with 2-hit tracking for one-shot `materialize_range` copies and multi-view alias support up to 8 views).
+- **O(log N + k) `BTreeMap` `CARD_COMPARE` elision with 256 KiB gap coalescing:** strips VRAM-resident blocks out of GPU `CARD_COMPARE` compute dispatches (`-54%` GPU compare pieces/frame, `~1.8 GB/frame` of redundant VRAM hashing skipped).
+- **Zero-overhead `watch::PUBLISHED` fast path:** `mark_lazy_clean` / `clear_lazy_clean` keeps `PAGE_NOACCESS` blocks on the O(1) bitset fast path instead of falling back to `VirtualQuery` scans, and saturated lengths (`usize::MAX`) return in `<1 ms`.
+
+### 2. NVIDIA 8 GB VRAM & 16 GB RAM Residency Tuning (`feat-nvidia-8gb-16gb-tuning`)
+- **Files:** `crates/victory-gpu/src/resource.rs`, `pool.rs`, `residency.rs`, `draw.rs`, `pipeline/make.rs`, `crates/victory-shader/src/emit/mod.rs`
+- **BC1–BC7-only 3D texture mip capping (`VICTORY_MAX_TEX_DIM=1024`):** caps heavy 3D world textures while keeping all UI, HUD, and font atlases at full native resolution so in-game text renders crisp and complete.
+- **8 GB VRAM / 16 GB RAM guardrails:** keeps Peak VRAM around **`5.85 GB / 8.19 GB`** (`1.33 GB` below budget) and shortens per-frame pipeline wait budgets (`25 ms` world / `250 ms` screen) so entering new rooms compiles shaders asynchronously without freezing or tripping the 30-second render watchdog.
+- **Fast NVIDIA Wave32 DXIL lowering & pooled L0/VRAM heaps:** concise float ops and 128-bit wide loads auto-enabled on Wave32 / `<= 9 GiB` GPUs.
+
+### 3. Surgical Dead-RT Elision & Non-RT Ambient GI Floor (`feat-dead-rt-elision-lighting`)
+- **Files:** `crates/victory-gpu/src/pipeline/make.rs`, `crates/victory-gpu/src/ambient.rs`
+- **`VICTORY_SKIP_DEAD_RT=1`:** when `VICTORY_BVH_BUILDER=0`, skips only the 6 empty-BVH GI/reflection/VBuffer compute shaders (`CS_RaytraceVBuffer`, `CS_IrradianceCache_GatherVBuffer`, `CS_Primary_GatherVBuffer`, `CS_PPR_Raytrace`, `CS_RTDistantShadowTrace`, `CS_LaserLightShadowRaytracing`) while preserving shadow passes.
+- **`VICTORY_AMBIENT_FLOOR=0.08` + `VICTORY_AMBIENT=1.0`:** prevents pitch-black indoor rooms in Non-RT mode while preserving full sunset/direct lighting contrast.
+
+### 4. Uncapped Frame Pacing + DXGI Tearing + 120 Hz Mode (`feat-fps-uncap-tearing`)
+- **Files:** `crates/victory-gpu/src/frame.rs`, `dxgi.rs`, `host.rs`
+- Overrides the console title's 30 FPS `SetFrameIntervalX(33.333ms)` lock (`VICTORY_FPS_CAP=0` = uncapped by default; set `VICTORY_FPS_CAP=60`/`120` for a custom cap or `VICTORY_UNCAP_FPS=0` to restore 30 FPS).
+- Advertises 60 Hz + 120 Hz display modes and enables `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` / `DXGI_PRESENT_ALLOW_TEARING` for zero-VSync-stall presentation (verified `576–607 FPS` on menus previously locked to `30.0 FPS`).
+
+### 5. Native Mouse Capture, Watchdog Deadlock Breaker & Launcher (`feat-mouse-capture-launcher`)
+- **Files:** `crates/victory-hle/src/modules/gameinput.rs`, `lifecycle.rs`, `crates/victory-gpu/src/queue/behind.rs`, `pipeline.rs`, `Play-Callisto6.cmd`
+- Click-to-lock cursor capture (`F8` / `Alt+Tab` release) routed into `GameInputKindMouse` + right-stick camera emulation (`LMB=RT`, `RMB=LT`).
+- `4,000 ms` non-folded cross-queue barrier deadlock breaker in `queue::behind` + moved 2,800+ Frame-1 `"first bind"` logs to `debug!` to eliminate multi-thread `stderr.lock()` watchdog stalls.
+- Interactive `Play-Callisto6.cmd` launcher with Non-RT / RT / Safe / Deep Pre-Warm modes and mandatory shader + pipeline pre-warming.
+
+---
+
+## Measured Benchmarks (RTX 4060 Laptop 8 GB · 16 GB RAM)
+
+| Metric (Steady-State 3D World) | Baseline (`pareto-residency`) | Callisto6 (`final_verified`) | Improvement |
+|---|---:|---:|---:|
+| **3D Frame Rate / Frame Time** | `12.1–12.7 FPS` (`79–83 ms`) | **`14.0 FPS` (`71.5 ms`)** | **+10–15% FPS** |
+| **Menus / Loading FPS Cap** | `30.0 FPS` (hard-locked) | **`576–607 FPS` (uncapped)** | **30 FPS lock removed** |
+| **VRAM-Resident Lazy Blocks** | `0` (`0 MB`) | **`4,842` (`302.6 MB` in VRAM)** | **+302.6 MB VRAM-resident** |
+| **GPU `CARD_COMPARE` Pieces / Frame** | `12,629` | **`5,834`** (`1,837 MB` VRAM hashing skipped/frame) | **-54%** |
+| **PCIe GPU→CPU Fetches / Frame** | `1,007` (`63.8 MB`) | **`478` (`29.5 MB`)** | **-54%** |
+| **Copy-Back Time & Bytes / Frame** | `30.2 ms` (`47.9 MB`) | **`13.6–18.2 ms` (`25.0 MB`)** | **-40% to -55%** |
+| **Peak VRAM Usage** | `7,167 MB / 8,188 MB` | **`5,853 MB / 8,188 MB`** | **-1,314 MB (`1.33 GB` free headroom)** |
+| **GPU Busy (`the card's clock`)** | `~90–95%` | **`81–83%`** (`12–14 ms` idle behind CPU submit) | **-10% GPU load** |
+
+---
+
+## Quick Start (Bring Your Own Game Files)
+
+### Requirements
+- Windows 10/11 x64, AVX2 CPU, **16 GB+ RAM** (with pagefile enabled), Direct3D 12 GPU with Shader Model 6.6 & Mesh Shaders (**8 GB+ VRAM**)
+- Rust toolchain (pinned in `rust-toolchain.toml`) + MSVC C++ Build Tools + Windows SDK
+- Your own complete Xbox Series dump folder containing `game_scarlett_master.exe`
+
+### Build & Run
 ```powershell
-$env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
-.\Play-VIctory.cmd pareto-residency
+git clone https://github.com/mazenelnahal11/callisto6.git
+cd callisto6
+cargo build --release --locked -p victory
+
+# Point to your own Xbox dump folder:
+$env:VICTORY_GAME_DIR = 'D:\Games\YourDumpFolder'
+.\Play-Callisto6.cmd
 ```
 
-The launcher selects Series S and the RTX-tested residency settings. It builds its shader cache locally under `%LOCALAPPDATA%\VIctory\cache-pareto`. Set `VICTORY_CACHE_DIR` to reuse an existing cache outside the checkout. Windows x64, an AVX2 CPU, and a Direct3D 12 GPU with shader model 6.6 and mesh shader support are required.
+Pick **`[1]` (WITHOUT Ray Tracing — Recommended)** for best FPS and bright ambient GI, **`[2]`** for experimental RT/BVH, **`[3]`** for Safe Mode, or **`[4]`** to pre-warm +3,000 extra room/scene pipelines.
 
-To build from this checkout, install the pinned Rust toolchain and the MSVC C++ build tools with a Windows SDK, then run `cargo build --release --locked -p victory`. The same launcher finds `target\release\victory.exe`. The sections below describe the upstream AMD fork and its separate launcher.
-
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
-This one is about **speed on AMD RDNA 3**: the world at 30 frames a second on
-one PC, without giving up the picture. It is not there yet.
-
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
-
-## Where it stands (2026-11-25)
-
-Tested on one machine only: Windows 11, Intel i9-12900K, 64 GB RAM, Radeon
-RX 7900 XTX, 1440p, the Series X profile.
-
-| | |
-|---|---|
-| Menus, videos, loading screens | 30 fps |
-| Prologue, indoors | 50-75 ms a frame (13-20 fps) |
-| First mission with the boat | 46-53 ms (19-22 fps) |
-| Street chase with many cars and people | 100-165 ms (6-10 fps), single frames far longer |
-| Outdoors on foot, the camp | 60-90 ms |
-| Flying | 42-57 ms |
-| Longest session so far | 41 minutes, no crash |
-| Memory | 40-46 GB of private memory: **64 GB of RAM recommended** |
-
-It started at 280 ms a frame in the same scenes two days earlier.
-
-What is known to be wrong:
-
-- Trees, plants and far buildings flicker outdoors in some places.
-- Rooms with little direct light are too dark without `-RayTracing`.
-- Textures of what just came into view appear late while the title streams.
-- The first run with a new driver or a new build stutters while the driver makes
-  pipelines (`victory warm` makes them ahead).
-- Recording a frame in the world makes the title's own watchdog end it.
-
-## How to run it
-
-You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
-model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
-tools, and your own dump of the title.
-
+Optional overrides before launching:
 ```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
-copy victory.example.toml victory.toml      # then set your paths, outside this folder
-cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path of your copy's executable>
+$env:VICTORY_FPS_CAP = '60'        # Cap FPS (0 = uncapped default)
+$env:VICTORY_MAX_TEX_DIM = '1024'  # 3D BC1-BC7 texture cap (512, 1024, 2048, or 0 for full)
+$env:VICTORY_AMBIENT_FLOOR = '0.08' # Non-RT indoor brightness floor
 ```
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+---
 
-Before the first run, ahead of time (both can be stopped and go on later):
+## Credits & Upstream Projects
 
-```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
-```
+Callisto6 stands on the shoulders of the entire VIctory ecosystem and console emulation community. Full git history and commit attribution are preserved:
 
-Commands, debugging switches and upstream's own description:
-[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
-described in a comment where it is read.
-
-## What is different here
-
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
-
-- **List calls are written down, not carried out, on the title's threads**
-  (`VICTORY_THIN`): eight threads of ours translate them.
-- **Submissions are prepared by a thread of ours and joined**
-  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
-  threads spread: refreshes, compares (AVX2), descriptor records, landings.
-- **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
-- **Buffer fills that need bytes still on the card are done on the card**
-  (`VICTORY_CARD_STEPS`) instead of waiting for it.
-- **The title's writes are caught more cheaply**: one view opened at a fault,
-  blocks that rest, places in the title's code that look before they write.
-- **Textures go up on a copy queue of their own** and a slot shows one only after
-  its upload ran, which also ended a device loss that came every 15 minutes or so.
-- **Boats float**: textures that shaders write and the title's CPU reads go back
-  to title memory (from fxceless and Geckomacabre, on by default here).
-- **Frame record and replay** with per-pass times and shader variants compared
-  turn by turn ([docs/replay.md](docs/replay.md)).
-
-## Credits
-
-This is a tree of other people's work with more on top. The history is kept, and
-commits taken from elsewhere name the commit and its author.
-
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
-  this one started from, and the people whose pull requests it carries.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
-  the ambient light idea, pipeline workers, and work by romainhedouin.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
-- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
-  every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
-  reads into title memory.
-- **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** — Original Xbox Series X|S compatibility layer, PE loader, HLE runtime services, Direct3D 12 backend, and GCN/RDNA2-to-DXIL shader recompiler.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** — Major upstream fork and community pull requests.
+- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)** — Thin command lists (`VICTORY_THIN`), async submit queue (`VICTORY_ASYNC_SUBMIT`), relay/land (`VICTORY_RELAY`, `VICTORY_LAND`), `VICTORY_CARD_STEPS`, background texture queue, and frame replay tooling.
+- **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** — NVIDIA Wave32 lowering, Series S two-plane presentation (`RetailPlane`), RTX residency budgets, fallback heaps, and `pareto-residency` launcher baseline.
+- **[DexNom/VIctory](https://github.com/DexNom/VIctory)** — Ray tracing fixes, cube gradients, and sparse texture work.
+- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)** — Ambient indirect lighting stand-in (`ambient.rs`), pipeline workers, and contributions by `romainhedouin`.
+- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)** — Upstream fixes and contributions.
+- **[myokex/victory-amd](https://github.com/myokex/victory-amd)** — Multi-view page guarding (with `Spexivus`, `joroyt`, and `tightfall`) and `Joshua Odom`'s title-memory reads.
+- **Geckomacabre** & **cxy0072019-sketch** — Shader-written texture read-back (`texback.rs`).
+- **[ivall/xcl](https://github.com/ivall/xcl)** (GPL-2.0-only) — Reference behavior notes (no code from XCL is included).
+- **RPCS3 / shadPS4 / Xenia** — Architectural inspiration for demand-fault GPU-resident memory management on discrete PC GPUs.
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
-covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, matching upstream VIctory. See [LICENSE](LICENSE) and [docs/asset-policy.md](docs/asset-policy.md).

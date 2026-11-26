@@ -95,8 +95,31 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+/// True on 16 GiB-class systems (`<= 20 GiB` physical RAM), where Windows
+/// naturally keeps available physical memory under 3 GiB once a large title is
+/// mapped even when pagefile commit headroom is plentiful.
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 20 * GIB))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
+    next_pressure_for(was, physical, commit, false)
+}
+
+fn next_pressure_for(was: bool, physical: u64, commit: u64, small_ram: bool) -> bool {
+    if small_ram {
+        // On 16 GiB Windows hosts, the OS Standby cache naturally keeps free
+        // physical RAM around 200-500 MiB even while 5-14 GiB of commit is free.
+        // Only throttle texture streaming when commit headroom or physical RAM
+        // is genuinely low so UI/world textures do not stall mid-load.
+        if was {
+            physical < 256 * MIB || commit < 3584 * MIB
+        } else {
+            physical <= 128 * MIB || commit <= 2560 * MIB
+        }
+    } else if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
@@ -109,7 +132,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, physical, commit, small_host_ram());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {

@@ -81,6 +81,50 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
+    static SKIP_RT_PASSES: OnceLock<bool> = OnceLock::new();
+    let skip_extra_rt = *SKIP_RT_PASSES.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        !builder && std::env::var_os("VICTORY_SKIP_RT_PASSES").is_some_and(|v| v == "1")
+    });
+    if skip_extra_rt {
+        const DEAD_RT_WITHOUT_BVH: &[&[u8]] = &[
+            b"CS_RaytraceVBuffer",
+            b"CS_IrradianceCache_GatherVBuffer",
+            b"CS_IrradianceCache_ShadowTrace",
+            b"CS_Primary_GatherVBuffer",
+            b"CS_RaytraceShadows",
+            b"CS_RTDistantShadowTrace",
+            b"CS_RTShadowTrace",
+            b"CS_LaserLightShadowRaytracing",
+            b"CS_PPR_Raytrace",
+        ];
+        if DEAD_RT_WITHOUT_BVH.iter().any(|name| named(shaders, name)) {
+            return Some("ray-tracing traversal shader without BVH (VICTORY_SKIP_RT_PASSES=1), left out");
+        }
+    }
+    // Even in Non-RT mode with shadow-mask shaders enabled (so indoor/outdoor
+    // lighting stays bright), these empty-BVH GI/reflection/VBuffer ray-trace
+    // shaders trace against no BVH and produce zero hits (ambient.rs supplies
+    // the indirect radiance stand-in). Skip by default when BVH is off;
+    // `VICTORY_SKIP_DEAD_RT=0` keeps them running.
+    static SKIP_DEAD_RT: OnceLock<bool> = OnceLock::new();
+    let skip_dead_rt = *SKIP_DEAD_RT.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        !builder && std::env::var_os("VICTORY_SKIP_DEAD_RT").is_none_or(|v| v != "0")
+    });
+    if skip_dead_rt {
+        const NON_SHADOW_DEAD_RT: &[&[u8]] = &[
+            b"CS_RaytraceVBuffer",
+            b"CS_IrradianceCache_GatherVBuffer",
+            b"CS_Primary_GatherVBuffer",
+            b"CS_PPR_Raytrace",
+            b"CS_RTDistantShadowTrace",
+            b"CS_LaserLightShadowRaytracing",
+        ];
+        if NON_SHADOW_DEAD_RT.iter().any(|name| named(shaders, name)) {
+            return Some("non-shadow ray-tracing shader without BVH (VICTORY_SKIP_DEAD_RT=1), left out");
+        }
+    }
     None
 }
 
@@ -186,21 +230,26 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 fn wait_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
+        // Keep per-frame world pipeline wait short on 16 GB / NVIDIA hosts so
+        // walking into new rooms compiles shaders asynchronously instead of
+        // freezing the render thread and tripping the title's 30 s watchdog.
+        let default_ms = if crate::residency::small_host_ram() { 25 } else { 500 };
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
+            .unwrap_or(default_ms);
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
-/// 10 s; 0: like the others). Below the title's 30 s watchdog.
+/// 10 s on 32+ GB hosts, 250 ms on 16 GB hosts; 0: like the others).
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
+        let default_ms = if crate::residency::small_host_ram() { 250 } else { 10_000 };
+        let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default_ms);
         Duration::from_millis(millis)
     })
 }
@@ -488,13 +537,19 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count_for(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
+        let asked = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        let mut workers = worker_count_for(
+            asked,
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
         );
+        if asked.is_none() && crate::residency::small_host_ram() {
+            // Limit parallel NVIDIA DXIL-to-SASS compilations on 16 GB RAM hosts
+            // so cold pipeline bursts do not thrash the pagefile and trip the watchdog.
+            workers = workers.min(4);
+        }
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
@@ -522,8 +577,6 @@ fn workers() -> bool {
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
-                        } else {
-                            super::library::save(false);
                         }
                     }
                 });

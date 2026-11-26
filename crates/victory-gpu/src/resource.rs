@@ -1265,12 +1265,68 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// Maximum width/height for read-only streamed 2D mipmapped title textures
+/// (`VICTORY_MAX_TEX_DIM`; `0` = uncapped). On 8 GB-class VRAM cards
+/// (`<= 9 GiB` D3D12 budget), defaults to `1024` so 4K/2K streamed world
+/// textures use 4x–16x less VRAM, staging RAM, and detile time while render
+/// targets, UI, fonts, and `<= 1024px` textures stay full resolution.
+#[cfg(windows)]
+pub(crate) fn max_tex_dim() -> u32 {
+    static MAX_DIM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX_DIM.get_or_init(|| {
+        if let Ok(v) = std::env::var("VICTORY_MAX_TEX_DIM")
+            && let Ok(dim) = v.trim().parse::<u32>()
+        {
+            tracing::info!(max_tex_dim = dim, "texture max dimension override (VICTORY_MAX_TEX_DIM)");
+            return dim;
+        }
+        let small_vram = crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, ..]| budget >= (1 << 30) && budget <= (9 << 30));
+        let dim = if small_vram { 1024 } else { 0 };
+        if dim > 0 {
+            tracing::info!(max_tex_dim = dim, "8 GB VRAM mode: capping streamed 2D mipmapped textures (set VICTORY_MAX_TEX_DIM=0 to disable)");
+        }
+        dim
+    })
+}
+
+/// Minimum mip level to satisfy [`max_tex_dim`] for a read-only streamed 2D
+/// block-compressed world texture (`0` if uncapped or ineligible).
+///
+/// Restricting to BC1–BC7 (`DXGI_FORMAT` 70..=84, 94..=99) with full mip chains
+/// (`mip_levels >= 6`) guarantees font atlases, SDF text sheets, UI/HUD overlays,
+/// and uncompressed data textures always stay at full native resolution.
+#[cfg(windows)]
+pub(crate) fn min_mip_for_cap(desc: &ResourceDesc) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    let max_dim = max_tex_dim();
+    let is_bc = matches!(desc.format, 70..=84 | 94..=99);
+    if max_dim == 0
+        || !fills(desc)
+        || !is_bc
+        || desc.dimension != TEXTURE_2D
+        || desc.depth_or_array_size != 1
+        || desc.mip_levels < 6
+        || desc.sample_count > 1
+    {
+        return 0;
+    }
+    let max_level = u32::from(desc.mip_levels).saturating_sub(1);
+    let mut mip = 0u32;
+    while mip < max_level && ((desc.width >> mip) > u64::from(max_dim) || (desc.height >> mip) > max_dim) {
+        mip += 1;
+    }
+    mip
+}
+
 /// The level a host copy begins at for views that start at `first`: one the
 /// host can have as a texture's level 0 ([`read_from`]; block-compressed
 /// formats in whole blocks).
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
+    let first = first.max(min_mip_for_cap(desc));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -1581,8 +1637,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
+            let cap = min_mip_for_cap(&r.desc);
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
+            } else if cap > 0 {
+                base = base_level(&r.desc, cap);
             }
         }
         let texture = match texture {
@@ -1729,7 +1788,15 @@ pub(crate) fn targets_room_kept() -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or_else(
+                || {
+                    let small_vram = crate::host::host()
+                        .and_then(|h| h.video_memory())
+                        .is_some_and(|[budget, ..]| budget >= (1 << 30) && budget <= (9 << 30));
+                    if small_vram { 1536 << 20 } else { 3072 << 20 }
+                },
+                |mb| mb.min(8192) << 20,
+            )
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
@@ -2036,11 +2103,19 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+        Some([budget, used, _, shared]) if keep => {
+            // When 8 GB top-mip capping is active, filled textures take < 1 GiB
+            // total; measure actual VRAM usage here instead of adding synthetic
+            // future-reservation padding that trips eviction sweeps while 2+ GiB
+            // of local VRAM is still free.
+            let effective = if max_tex_dim() > 0 {
+                used.saturating_sub(crate::pool::texture_room())
+            } else {
+                used.saturating_sub(crate::pool::texture_room())
+                    + crate::shadow::card_room_kept()
+                    + targets_room_kept()
+            };
+            crate::host::vram_keep_with_shared(budget, effective, shared)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -2078,8 +2153,12 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
+    // Bound each sweep tick on the submitting thread so texture retirement
+    // never creates multi-second frame stalls; remaining work continues next tick.
+    const MAX_EVICT_PER_TICK: u64 = 128;
+    const MAX_SWEEP_US: u128 = 3_000;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
+        if bytes >= most || went >= MAX_EVICT_PER_TICK || (looked & 63 == 63 && began.elapsed().as_micros() >= MAX_SWEEP_US) {
             break;
         }
         looked += 1;

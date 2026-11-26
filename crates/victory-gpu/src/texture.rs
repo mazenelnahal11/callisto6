@@ -1184,6 +1184,19 @@ impl Staging {
         let there = |from: u64, to: u64| {
             to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
         };
+        let max_dim = crate::resource::max_tex_dim();
+        let mut cap_mip = 0u64;
+        if max_dim > 0 && mips.len() > 1 {
+            let max_level = (mips.len() - 1) as u64;
+            while cap_mip < max_level {
+                let m = &mips[cap_mip as usize];
+                if m.width <= max_dim && m.height <= max_dim {
+                    break;
+                }
+                cap_mip += 1;
+            }
+        }
+        let first = first.max(cap_mip);
         let mut held = 0u32;
         for (level, m) in mips.iter().enumerate().take(tail) {
             let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };

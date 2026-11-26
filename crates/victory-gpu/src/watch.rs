@@ -610,6 +610,23 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// Records in the write journal that a lazy GPU-resident block at
+/// `[at, at + len)` was materialized back into title memory so any other
+/// overlapping host copy or tracked texture observes the fresh GPU bytes.
+pub(crate) fn note_materialized(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    if j.kept {
+        j.ahead_asked = now;
+    }
+    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+        j.note(page, WHOLE, now);
+    }
+}
+
 /// The blocks of `[at, at + len)` whose pages the title shows at other
 /// addresses too, and there.
 fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
@@ -1530,7 +1547,7 @@ pub(crate) fn landing(at: usize, len: usize) {
             }
         }
     }
-    writing(at, len);
+    open_for_writing(at, len);
 }
 
 
@@ -1644,9 +1661,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
+        && (PROTECTED.any(first, first + 1) || crate::lazy::is_lazy(first) || {
             let g = guards_timed();
-            g.protected.contains(first) || g.absent.contains(first)
+            g.protected.contains(first) || g.absent.contains(first) || g.clean.contains(first)
         });
     if !known && !is_view(start, end) {
         return None;
@@ -1696,7 +1713,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let mut written = Vec::new();
     for word in first / 64..last.div_ceil(64) {
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
-        written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
+        written.extend(
+            BitsOf(!known & in_word(word * 64, first, last))
+                .map(|bit| word * 64 + bit)
+                .filter(|&block| !crate::lazy::is_lazy(block)),
+        );
     }
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
@@ -1727,7 +1748,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if cover(&mut g, block, block + 1) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) && !crate::lazy::is_lazy(block) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect(&mut g, from, to);
@@ -1854,7 +1875,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     if g.protected.contains(block) {
         return true;
     }
-    if g.left_alone(block) || g.rests(block, rest()) {
+    if g.left_alone(block) || g.rests(block, rest()) || crate::lazy::is_lazy(block) {
         return false;
     }
     // Ahead of the protection.
@@ -2035,9 +2056,40 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
-/// The runtime calls it (as `kernel_will_write`) before the title's kernel
-/// reads into its own memory.
-pub fn writing(at: usize, len: usize) {
+/// Releases any read-only guard on `[at, at + len)` so `crate::lazy` can take
+/// exclusive ownership of the block's page protection without pinning it hot.
+pub(crate) fn release_guard_for_lazy(at: usize, len: usize) {
+    let last = at.saturating_add(len).div_ceil(BLOCK);
+    if !light() || PROTECTED.any(at / BLOCK, last) {
+        let mut g = guards_timed();
+        open(&mut g, at, at.saturating_add(len));
+    }
+}
+
+/// Marks a 64 KiB block that `crate::lazy` has just protected `PAGE_NOACCESS`
+/// as clean & published so `watch::published` / `Shadow::nothing_new` stay on
+/// the O(1) bitset fast path instead of falling back to `guard()`/`VirtualQuery`.
+/// Safe because `PAGE_NOACCESS` prevents any CPU write without faulting into
+/// `lazy::on_fault`, which calls [`clear_lazy_clean`] before restoring RW.
+pub(crate) fn mark_lazy_clean(block: usize) {
+    let mut g = guards();
+    g.clean.insert(block);
+    if light() {
+        PUBLISHED.set(block);
+    }
+}
+
+/// Clears the lazy-clean / published bits for `block` before `crate::lazy`
+/// restores `PAGE_READWRITE` or purges an unmapped block.
+pub(crate) fn clear_lazy_clean(block: usize) {
+    let mut g = guards();
+    g.clean.remove(block);
+    PUBLISHED.clear(block);
+}
+
+/// Opens guarded blocks of `[at, at + len)` for a write without pinning the
+/// range `CPU_HOT` in `crate::lazy` (used by our own shader-write landings).
+fn open_for_writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2054,6 +2106,13 @@ pub fn writing(at: usize, len: usize) {
     crate::descriptor::host::remapped(at, len);
 }
 
+/// The runtime calls it (as `kernel_will_write`) before the title's kernel
+/// reads into its own memory.
+pub fn writing(at: usize, len: usize) {
+    crate::lazy::pin_hot(at, len);
+    open_for_writing(at, len);
+}
+
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
 pub struct KernelWrite(usize, usize);
@@ -2065,6 +2124,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::lazy::pin_hot(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -2148,6 +2208,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::lazy::pin_hot(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -2440,6 +2501,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::lazy::purge_unmapped(at, len);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -2450,6 +2512,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::lazy::purge_unmapped(at, len);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -2474,6 +2537,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if len != 0 {
+        crate::lazy::purge_unmapped(at, len);
+    } else {
+        crate::lazy::purge_unmapped(at, BLOCK);
+    }
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -2578,6 +2646,15 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // Lazy GPU-resident demand-fault readback (handles both CPU reads and
+        // CPU writes — including safecopy reads — to PAGE_NOACCESS blocks owned
+        // by card-resident buffers).
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::lazy::on_fault(r.ExceptionInformation[1])
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE

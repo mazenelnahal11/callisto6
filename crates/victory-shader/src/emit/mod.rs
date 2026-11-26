@@ -220,7 +220,17 @@ pub fn builder_bounds() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let env = std::env::var("VICTORY_SHADER_OPT").ok();
+        let base = parse_shader_opt(env.as_deref());
+        // On Wave32 (NVIDIA) GPUs without a dedicated scalar load unit, vectorize
+        // 4x scalar buffer loads into 128-bit `rawBufferLoad` (`LDG.E.128`) by default.
+        if env.is_none() && lower::host_max_wave() == 32 {
+            base | bitcode::opt::WIDE
+        } else {
+            base
+        }
+    })
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD

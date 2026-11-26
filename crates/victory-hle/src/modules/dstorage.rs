@@ -236,7 +236,18 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
         std::env::var("VICTORY_DSTORAGE_STAGING_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+            .unwrap_or_else(|| {
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+                    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+                    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+                    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullTotalPhys <= (20u64 << 30) {
+                        return 128;
+                    }
+                }
+                256
+            })
     }) << 20;
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {

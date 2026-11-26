@@ -30,8 +30,12 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
+/// The same while the card has room ([`room`]): 4 GiB of them on large-VRAM cards.
 const SPARE_KEPT: usize = 64;
+/// On 8 GB-class VRAM cards (`<= 9 GiB` D3D12 budget), cap spare empty 64 MiB
+/// texture blocks to 256 MiB instead of squatting on up to 4 GiB of VRAM.
+const SPARE_KEPT_SMALL_VRAM: usize = 4;
+const SMALL_VRAM_BUDGET: u64 = 9 << 30;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
@@ -51,11 +55,27 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    if let Ok(mut pool) = BUFFERS.try_lock() {
+        let buf_limit = if pressure { 0 } else { SPARE };
+        pool.reclaim(tick, buf_limit, true);
+    }
+    if let Ok(mut pool) = SHARED_BUFFERS.try_lock() {
+        let buf_limit = if crate::residency::critical_commit() {
+            0
+        } else if pressure {
+            1
+        } else {
+            SPARE
+        };
+        pool.reclaim(tick, buf_limit, true);
+    }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
             1
+        } else if crate::residency::small_host_ram() {
+            limit.min(4)
         } else {
             limit
         };
@@ -65,7 +85,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => {
+            if budget >= (1 << 30) && budget <= SMALL_VRAM_BUDGET { SPARE_KEPT_SMALL_VRAM } else { SPARE_KEPT }
+        }
         _ => SPARE,
     }
 }
@@ -98,7 +120,17 @@ pub(crate) fn on() -> bool {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        std::env::var("VICTORY_RIPE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| {
+                let small_vram = crate::host::host()
+                    .and_then(|h| h.video_memory())
+                    .is_some_and(|[budget, ..]| budget > 0 && budget <= SMALL_VRAM_BUDGET);
+                if small_vram { 2 } else { 12 }
+            })
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -347,6 +379,9 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static BUFFERS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE));
+static SHARED_BUFFERS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE));
+static BAR_BUFFERS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -409,13 +444,22 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     Some((owned, memory.0, piece.start, data))
 }
 
-/// An object the host texture holds and releases when it goes: its piece
+#[derive(Clone, Copy)]
+enum Kind {
+    Texture,
+    UavBuffer,
+    SharedBuffer,
+    BarBuffer,
+}
+
+/// An object the host resource holds and releases when it goes: its piece
 /// is free then.
 #[repr(C)]
 struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    kind: Kind,
 }
 
 struct Methods([*const (); 3]);
@@ -452,8 +496,15 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            match gone.kind {
+                Kind::UavBuffer => lock(&BUFFERS).give(gone.piece, now()),
+                Kind::SharedBuffer => lock(&SHARED_BUFFERS).give(gone.piece, now()),
+                Kind::BarBuffer => lock(&BAR_BUFFERS).give(gone.piece, now()),
+                Kind::Texture => {
+                    HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                    lock(&TEXTURES).give(gone.piece, now());
+                }
+            }
         }
         left
     }
@@ -478,18 +529,221 @@ fn made_now(texture: &ID3D12Resource) {
     recent.push_back((texture.as_raw() as usize, now));
 }
 
-/// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+/// Makes `resource` give `piece` back when the last reference to it goes.
+fn give_back_with(resource: &ID3D12Resource, piece: Piece, kind: Kind) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, kind }));
     // SAFETY: a COM object of ours with one reference, which this takes and
-    // drops at the end; the texture takes its own.
+    // drops at the end; the resource takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if resource.SetPrivateDataInterface(&KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
-            // under a texture that may be alive.
+            // under a resource that may be alive.
             std::mem::forget(object);
+        }
+    }
+}
+
+/// A CPU-mapped write-back L0 shared UAV buffer of `size` bytes placed inside a
+/// 64 MiB L0 buffer heap (`ALLOW_ONLY_BUFFERS`), collapsing thousands of
+/// per-buffer `CreateCommittedResource` + `mapped()` fence waits into a few
+/// dozen placed heaps. Returns `None` for large buffers (`> 8 MiB`) or errors.
+pub(crate) fn shared_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !on() || size == 0 || size > BLOCK / 8 {
+        return None;
+    }
+    let aligned = size.next_multiple_of(64 << 10);
+    let (piece, heap, again) = lock(&SHARED_BUFFERS).take(aligned, 64 << 10, now(), || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "no block of shared buffer memory");
+            return None;
+        }
+        if let Some(h) = &heap
+            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+        {
+            tracing::warn!(error = %e, "a block of shared buffer memory is not resident");
+            return None;
+        }
+        heap
+    })?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 64 << 10,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the piece is exclusively ours and 64 KiB aligned inside a live L0 buffer heap.
+    let result = unsafe {
+        device
+            .CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            .and_then(|()| {
+                let b = made.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))
+            })
+    };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            if again {
+                // SAFETY: freshly mapped exclusively owned buffer of `size` bytes.
+                unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
+            }
+            give_back_with(&made, piece, Kind::SharedBuffer);
+            Some((made, data.cast()))
+        }
+        _ => {
+            lock(&SHARED_BUFFERS).give(piece, now());
+            None
+        }
+    }
+}
+
+/// A CPU-mapped Resizable BAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`) buffer of `size`
+/// bytes placed inside a 64 MiB `ALLOW_ONLY_BUFFERS` heap, avoiding per-buffer
+/// `CreateCommittedResource` and synchronous `mapped()` fence waits when
+/// `VICTORY_WINDOWS_BAR_MB` is enabled on ReBAR-capable NVIDIA GPUs.
+pub(crate) fn bar_buffer(device: &ID3D12Device, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    if !on() || size == 0 || size > BLOCK / 8 {
+        return None;
+    }
+    let aligned = size.next_multiple_of(64 << 10);
+    let (piece, heap, again) = lock(&BAR_BUFFERS).take(aligned, 64 << 10, now(), || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "no block of BAR upload buffer memory");
+            return None;
+        }
+        if let Some(h) = &heap
+            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+        {
+            tracing::warn!(error = %e, "a block of BAR upload buffer memory is not resident");
+            return None;
+        }
+        heap
+    })?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 64 << 10,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: if written { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the piece is exclusively ours and 64 KiB aligned inside a live GPU_UPLOAD heap.
+    let result = unsafe {
+        device
+            .CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            .and_then(|()| {
+                let b = made.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))
+            })
+    };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            if again {
+                // SAFETY: freshly mapped exclusively owned buffer of `size` bytes.
+                unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
+            }
+            give_back_with(&made, piece, Kind::BarBuffer);
+            Some((made, data.cast()))
+        }
+        _ => {
+            lock(&BAR_BUFFERS).give(piece, now());
+            None
+        }
+    }
+}
+
+/// A device-local UAV buffer of `size` bytes placed inside a 64 MiB VRAM buffer
+/// heap (`ALLOW_ONLY_BUFFERS`), avoiding per-buffer `CreateCommittedResource`
+/// and synchronous `mapped()` fence waits. Returns `None` for large buffers
+/// (`> 8 MiB`) or if allocation fails.
+pub(crate) fn uav_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+    if !on() || size == 0 || size > BLOCK / 8 {
+        return None;
+    }
+    let aligned = size.next_multiple_of(64 << 10);
+    let (piece, heap, _again) = lock(&BUFFERS).take(aligned, 64 << 10, now(), || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "no block of card buffer memory");
+            return None;
+        }
+        if let Some(h) = &heap
+            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+        {
+            tracing::warn!(error = %e, "a block of card buffer memory is not resident");
+            return None;
+        }
+        heap
+    })?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 64 << 10,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: the piece is exclusively ours and 64 KiB aligned inside a live buffer heap.
+    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            give_back_with(&made, piece, Kind::UavBuffer);
+            Some(made)
+        }
+        _ => {
+            lock(&BUFFERS).give(piece, now());
+            None
         }
     }
 }
@@ -550,7 +804,7 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            give_back_with(&made, piece, Kind::Texture);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {

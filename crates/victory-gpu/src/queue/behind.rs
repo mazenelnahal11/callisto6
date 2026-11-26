@@ -221,11 +221,17 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        // Only triggers when `!folded` (no pending thin-list translation or
+        // pipeline compile) and no queue has made progress for 4 s, breaking
+        // lost cross-queue barriers well ahead of the title's 30 s watchdog.
+        const CROSS_QUEUE_STALL: Duration = Duration::from_millis(4_000);
+        let mut stuck_since: Option<Instant> = None;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
                     if state.items.is_empty() {
+                        stuck_since = None;
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
                         // It stands at something the CPU may write without
@@ -240,7 +246,31 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
-            self.look(limit);
+            let mut moved = false;
+            while self.step_with(limit, false) {
+                moved = true;
+            }
+            if moved {
+                stuck_since = None;
+            } else {
+                let has_items = !self.lock().items.is_empty();
+                if has_items {
+                    let since = *stuck_since.get_or_insert_with(Instant::now);
+                    if super::forces() && since.elapsed() >= CROSS_QUEUE_STALL {
+                        let elapsed_ms = since.elapsed().as_millis() as u64;
+                        if self.step_with(limit, true) {
+                            tracing::warn!(
+                                ms = elapsed_ms,
+                                "cross-queue barrier stalled with no progress; forced oldest queued submission"
+                            );
+                            while self.step_with(limit, false) {}
+                            stuck_since = None;
+                        }
+                    }
+                } else {
+                    stuck_since = None;
+                }
+            }
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -250,7 +280,7 @@ impl<W: Work> Lane<W> {
 
     /// Does what is free to run of the entries before number `limit`.
     pub(super) fn look(&self, limit: u64) {
-        while self.step(limit) {}
+        while self.step_with(limit, false) {}
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -265,8 +295,9 @@ impl<W: Work> Lane<W> {
     }
 
     /// Does one entry: the oldest that is the first of its queue and free to
-    /// run. Whether there was one. Only one thread calls this.
-    fn step(&self, limit: u64) -> bool {
+    /// run (or the oldest blocked entry when `force_stuck` is true).
+    /// Whether there was one. Only one thread calls this.
+    fn step_with(&self, limit: u64, force_stuck: bool) -> bool {
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
@@ -291,15 +322,18 @@ impl<W: Work> Lane<W> {
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
-                // Nothing is free to run. With a present in the line the
-                // oldest goes on regardless: a wait is not kept across
-                // frames (`super::present`). (Not while there is work whose
-                // parts are not known: it may be what is waited for.)
+                // Nothing is free to run. With a present in the line (or a
+                // cross-queue stall exceeding CROSS_QUEUE_STALL) the oldest
+                // goes on regardless so a lost signal cannot trip the title's
+                // 30 s watchdog. (Not while there is folded work whose parts
+                // are not known yet.)
                 if folded {
                     return false;
                 }
                 let state = self.lock();
-                if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
+                if !super::forces()
+                    || (!force_stuck && !state.items.iter().any(|e| e.number < limit && e.what.shows()))
+                {
                     return false;
                 }
                 (first, true)

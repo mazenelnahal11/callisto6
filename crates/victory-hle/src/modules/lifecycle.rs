@@ -9,13 +9,13 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
+use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU, WINDOWINFO};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
@@ -226,11 +226,103 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// The title's main top-level window, used for mouse capture and clipping.
+static TITLE_WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// Whether the host mouse cursor is currently locked inside the title window.
+static MOUSE_CAPTURED: AtomicBool = AtomicBool::new(false);
+/// Suppresses left-click firing on the exact click that engaged capture until released.
+static SWALLOW_FIRST_CLICK: AtomicBool = AtomicBool::new(false);
+/// Accumulated vertical mouse wheel ticks (`WM_MOUSEWHEEL`).
+static WHEEL_Y: AtomicI64 = AtomicI64::new(0);
+
+/// `VICTORY_MOUSE=0` disables click-to-capture mouse locking.
+pub(crate) fn mouse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MOUSE").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn title_window() -> HWND {
+    TITLE_WINDOW.load(Ordering::Relaxed) as HWND
+}
+
+pub(crate) fn mouse_captured() -> bool {
+    MOUSE_CAPTURED.load(Ordering::Acquire)
+}
+
+pub(crate) fn swallow_first_click() -> bool {
+    SWALLOW_FIRST_CLICK.load(Ordering::Relaxed)
+}
+
+pub(crate) fn clear_swallow_first_click() {
+    SWALLOW_FIRST_CLICK.store(false, Ordering::Relaxed);
+}
+
+pub(crate) fn take_wheel_y() -> i64 {
+    WHEEL_Y.swap(0, Ordering::Relaxed)
+}
+
+/// Client rectangle of `hwnd` in screen coordinates, if valid.
+pub(crate) fn client_rect_screen(hwnd: HWND) -> Option<RECT> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut info: WINDOWINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<WINDOWINFO>() as u32;
+    // SAFETY: `info.cbSize` is initialized; `hwnd` is checked non-null.
+    if unsafe { wm::GetWindowInfo(hwnd, &mut info) } == 0 {
+        return None;
+    }
+    let r = info.rcClient;
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+/// Locks or releases the Windows cursor inside the title window's client area.
+pub(crate) fn set_mouse_captured(capture: bool) {
+    if capture && !mouse_enabled() {
+        return;
+    }
+    let hwnd = title_window();
+    if capture {
+        let Some(rect) = client_rect_screen(hwnd) else {
+            return;
+        };
+        let cx = rect.left + (rect.right - rect.left) / 2;
+        let cy = rect.top + (rect.bottom - rect.top) / 2;
+        let was = MOUSE_CAPTURED.swap(true, Ordering::AcqRel);
+        // SAFETY: valid screen rectangle and coordinates.
+        unsafe {
+            wm::ClipCursor(&rect);
+            wm::SetCursorPos(cx, cy);
+            wm::SetCursor(std::ptr::null_mut());
+        }
+        if !was {
+            tracing::info!("mouse captured in game window (press F8 or Alt+Tab to release)");
+        }
+    } else {
+        let was = MOUSE_CAPTURED.swap(false, Ordering::AcqRel);
+        SWALLOW_FIRST_CLICK.store(false, Ordering::Relaxed);
+        // SAFETY: null releases any active cursor clip.
+        unsafe {
+            wm::ClipCursor(std::ptr::null());
+            if was {
+                let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+                if !arrow.is_null() {
+                    wm::SetCursor(arrow);
+                }
+            }
+        }
+        if was {
+            tracing::info!("mouse released from game window (click window or press F8 to capture)");
+        }
+    }
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    TITLE_WINDOW.store(hwnd as usize, Ordering::Relaxed);
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -249,6 +341,7 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+        set_mouse_captured(false);
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -260,6 +353,45 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    match message {
+        wm::WM_LBUTTONDOWN if mouse_enabled() && !mouse_captured() => {
+            TITLE_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+            SWALLOW_FIRST_CLICK.store(true, Ordering::Relaxed);
+            set_mouse_captured(true);
+            return 0;
+        }
+        wm::WM_SETCURSOR if mouse_captured() && (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+            // SAFETY: hiding cursor while captured inside client area.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return 1;
+        }
+        wm::WM_MOUSEWHEEL if mouse_captured() => {
+            let delta = ((wparam >> 16) as u16) as i16;
+            WHEEL_Y.fetch_add(i64::from(delta), Ordering::Relaxed);
+        }
+        wm::WM_KILLFOCUS => {
+            set_mouse_captured(false);
+        }
+        wm::WM_ACTIVATE if (wparam & 0xFFFF) as u32 == wm::WA_INACTIVE => {
+            set_mouse_captured(false);
+        }
+        wm::WM_MOVE | wm::WM_SIZE if mouse_captured() => {
+            if let Some(rect) = client_rect_screen(hwnd) {
+                // SAFETY: updating clip rectangle after window move/resize.
+                unsafe { wm::ClipCursor(&rect) };
+            }
+        }
+        wm::WM_NCDESTROY => {
+            set_mouse_captured(false);
+            let _ = TITLE_WINDOW.compare_exchange(
+                hwnd as usize,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        _ => {}
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {

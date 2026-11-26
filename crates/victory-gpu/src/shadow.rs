@@ -219,11 +219,22 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
+        let max_override = env_mb("VICTORY_CARD_BUFFERS_MB");
+        let (mut min_bytes, mut max_bytes) = resolve_card_limits(
             vram_budget,
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
-            env_mb("VICTORY_CARD_BUFFERS_MB"),
+            max_override,
         );
+        // When 8 GB-class cards cap streamed 2D textures (`max_tex_dim > 0`),
+        // several GiB of VRAM stay free; give shader-written buffers up to
+        // 1.5 GiB on the card so large buffers (>= 1 MiB) don't fall back to
+        // 165+ MB/frame of CPU snapshotting and pagefile-thrashing compares.
+        if max_override.is_none()
+            && vram_budget.is_some_and(|b| b >= (1 << 30) && b <= (9 << 30))
+            && crate::resource::max_tex_dim() > 0
+        {
+            max_bytes = max_bytes.max(1536 << 20);
+        }
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
@@ -3517,6 +3528,7 @@ impl Shadow {
         let busy = if crate::watch::light() { joined(busy) } else { busy };
         let base = start / PAGE;
         for (a, e) in busy {
+            crate::lazy::prepare_shadow_refresh(self.id, a, e);
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
             // else the guards. The journal alone said nothing for copies
@@ -3530,6 +3542,9 @@ impl Shadow {
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 stale_pages_in(base, &copied, a, e, &written)
+                    .into_iter()
+                    .filter(|&page| !crate::lazy::is_owned_by(page, self.id))
+                    .collect()
             };
             if stale.is_empty() {
                 continue;
@@ -3731,6 +3746,9 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
+        if crate::lazy::has_foreign_lazy(self.id, from, to) {
+            return false;
+        }
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
             return false;
@@ -3753,9 +3771,39 @@ impl Shadow {
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
 
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
+    /// Writes `bytes` into the CPU-side staging buffer at offset `lo` when a
+    /// lazy GPU-resident block is materialized on demand.
+    pub(crate) fn write_staging(&self, lo: usize, bytes: &[u8]) {
+        if self.data.is_null() || lo.saturating_add(bytes.len()) > self.len as usize {
+            return;
+        }
+        // SAFETY: `[lo, lo + bytes.len())` is within `self.len` of the mapped staging buffer.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(lo), bytes.len()) };
+    }
+
+    /// Returns `true` if the CPU-side staging buffer at `[lo, lo + len)` is
+    /// bit-identical to `[title_addr, title_addr + len)`. Caller must ensure
+    /// `title_addr` is readable (e.g. `PAGE_READONLY`) for the duration.
+    pub(crate) fn staging_matches(&self, lo: usize, title_addr: usize, len: usize) -> bool {
+        if self.data.is_null() || title_addr == 0 || lo.saturating_add(len) > self.len as usize {
+            return false;
+        }
+        // SAFETY: `[lo, lo + len)` is inside the live staging buffer and
+        // `title_addr` is validated readable committed memory.
+        unsafe {
+            std::slice::from_raw_parts(self.data.add(lo), len)
+                == std::slice::from_raw_parts(title_addr as *const u8, len)
+        }
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        crate::lazy::prepare_shadow_refresh(self.id, from, to);
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
@@ -3865,6 +3913,16 @@ impl Shadow {
                 }
                 _ => 0,
             };
+            // A 64 KiB block currently kept GPU-resident by this shadow is
+            // PAGE_NOACCESS on the CPU (so CPU cannot have modified it) and its
+            // authoritative bytes already live in `self.buffer` in VRAM.
+            if crate::lazy::is_owned_by(page, self.id) {
+                crate::lazy::note_upload_skipped();
+                if let Some((first, known)) = run.take() {
+                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                }
+                continue;
+            }
             let at = &mut copied[page - base];
             let taken = (*at).max(ranged);
             if taken == 0 || write > taken {
@@ -4007,6 +4065,7 @@ impl Shadow {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        crate::lazy::note_cpu_write(at / PAGE);
                         held.copy_from_slice(title);
                         self.changed(at - start, next - start);
                         self.card_changed(at - start, next - start);
@@ -4835,7 +4894,12 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let removed = buffers().remove(&(start, resource));
+    if let Some(entry) = removed
+        && let Some(shadow) = entry.shadow
+    {
+        crate::lazy::release_shadow(shadow.id());
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -4975,7 +5039,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
+        let big = cards() && (len >= card_limits().0 || card_all());
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -4984,7 +5048,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        let (buffer, card) = match if big { card_for(size) } else { None } {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -5053,7 +5117,10 @@ const WINDOW: u64 = 4 << 20;
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
-        let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let kb = std::env::var("VICTORY_WINDOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .or_else(|| crate::residency::small_host_ram().then_some(256));
         grid(kb)
     })
 }
@@ -5092,7 +5159,11 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_WINDOW_TAILS").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::residency::small_host_ram(),
+    })
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,
@@ -5198,7 +5269,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        let default_mb = if host.video_memory().is_some_and(|[b, ..]| b >= (1 << 30) && b <= (9 << 30)) {
+            1024
+        } else {
+            4096
+        };
+        mb.unwrap_or(default_mb) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;

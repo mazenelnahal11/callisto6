@@ -35,6 +35,44 @@ struct Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// Target FPS cap override:
+/// - `VICTORY_FPS_CAP=0` (or `VICTORY_UNCAP_FPS=1`, default in non-test builds):
+///   `Some(0)` — completely uncapped (no 30 FPS sleep in `WaitFrameEventX`).
+/// - `VICTORY_FPS_CAP=<N>` (`N >= 1`): caps frame pacing at `N` FPS.
+/// - `VICTORY_UNCAP_FPS=0`: `None` — honor the title's requested interval (e.g. 30 FPS).
+pub(crate) fn fps_cap() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Ok(v) = std::env::var("VICTORY_FPS_CAP")
+            && let Ok(n) = v.trim().parse::<u32>()
+        {
+            return Some(n);
+        }
+        match std::env::var("VICTORY_UNCAP_FPS").as_deref() {
+            Ok("0") => None,
+            Ok("1") => Some(0),
+            _ => {
+                #[cfg(test)]
+                {
+                    None
+                }
+                #[cfg(not(test))]
+                {
+                    Some(0)
+                }
+            }
+        }
+    })
+}
+
+fn effective_interval(requested: Duration, cap: Option<u32>) -> Option<Duration> {
+    match cap {
+        None => Some(requested),
+        Some(0) => None,
+        Some(fps) => Some(Duration::from_micros(1_000_000 / u64::from(fps.max(1)))),
+    }
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -49,11 +87,18 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let requested = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval");
+    let cap = fps_cap();
+    let effective = effective_interval(requested, cap);
+    match cap {
+        Some(0) => tracing::info!(?requested, "frame interval overridden: uncapped (VICTORY_FPS_CAP=0)"),
+        Some(fps) => tracing::info!(?requested, effective = ?effective, fps, "frame interval overridden (VICTORY_FPS_CAP)"),
+        None => tracing::info!(interval = ?requested, "frame interval"),
+    }
+    let interval = effective.unwrap_or(Duration::ZERO);
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -132,6 +177,29 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    if fps_cap() == Some(0) {
+        let tick = last(kind).fetch_add(1, Ordering::Relaxed) + 1;
+        if origin {
+            let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+            if !token.is_null() {
+                // SAFETY: checked non-null; the title passes its token.
+                unsafe { token.write(frame) };
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        tracing::debug!(
+            kind,
+            timeout_ms,
+            flags,
+            hr = S_OK,
+            tick,
+            wait_us = 0u64,
+            frame = current(),
+            "frame wait (uncapped)"
+        );
+        let _ = (tick, timeout_ms, flags);
+        return S_OK;
+    }
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
@@ -150,10 +218,14 @@ pub(crate) extern "system" fn wait(
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        if !limit.is_zero() {
+            std::thread::sleep(limit);
+        }
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -261,5 +333,14 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    #[test]
+    fn effective_interval_uncaps_and_clamps_correctly() {
+        let thirty = Duration::from_micros(33_333);
+        assert_eq!(effective_interval(thirty, None), Some(thirty));
+        assert_eq!(effective_interval(thirty, Some(0)), None);
+        assert_eq!(effective_interval(thirty, Some(60)), Some(Duration::from_micros(16_666)));
+        assert_eq!(effective_interval(thirty, Some(120)), Some(Duration::from_micros(8_333)));
     }
 }
